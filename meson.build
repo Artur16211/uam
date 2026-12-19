@@ -77,9 +77,27 @@ uam_incs = []
 subdir('source')
 subdir('mesa-imported')
 
-uam = executable(
+# uam's compiler core as a library, with uam_api.h (LIBRARY.md)
+uam_lib = static_library(
 	'uam',
-	uam_files,
+	uam_files + files('uam_api.cpp'),
 	include_directories: uam_incs,
 	install: true,
+)
+install_headers('uam_api.h')
+
+uam = executable(
+	'uam',
+	uam_main_files,
+	link_with: uam_lib,
+	include_directories: uam_incs,
+	install: true,
+)
+
+# tests/library: uam_api.h against the tool's DKSH bytes (not built by default)
+uam_api_test = executable(
+	'uam_api_test',
+	files('tests/library/api_test.cpp'),
+	link_with: uam_lib,
+	build_by_default: false,
 )

@@ -13,6 +13,8 @@ Options:
 
 UAM is the shader compiler designed to produce precompiled DKSH shaders usable with the deko3d graphics API, specifically for the Nvidia Tegra X1 processor found inside the Nintendo Switch.
 
+This fork also builds uam as a library (`uam_api.h`) for programs that compile GLSL at run time: see [LIBRARY.md](LIBRARY.md).
+
 UAM is based on [mesa](https://www.mesa3d.org/)'s GLSL parser and TGSI infrastructure; as well as nouveau's nv50_ir code generation backend. As such, it inherits all the capabilities and the feature set (GLSL extension support) offered by mesa/nouveau for GM20x GPUs. In addition, there are a number of customizations and codegen improvements that produce code better suited for use with deko3d.
 
 ## Differences with standard GL and mesa/nouveau
