@@ -24,7 +24,7 @@
 #ifndef STRNDUP_H
 #define STRNDUP_H
 
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(__MINGW32__) /* MinGW has strndup */
 
 #include <stdlib.h> // size_t
 #include <string.h>

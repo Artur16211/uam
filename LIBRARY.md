@@ -26,6 +26,8 @@ call `init()` and every `compile()` on one thread, with a large stack (8 MB on t
 - **CMake**, without bison, flex or mako: `add_subdirectory(<uam>)` and link `uamlib`, or
   `cmake -S <uam> -B build`. With devkitPro's `Switch.cmake` toolchain it builds for the Switch.
   The tool is the target `uam_tool` on desktop builds, built only on request.
+  On Windows it builds with MinGW (`compat/windows.h` gives `strchrnul`; aligned memory comes from
+  `_aligned_malloc`).
 - **Makefiles**: set `UAM_DIR` and include `sources.mk` (`UAM_SRC`); add `$(UAM_DIR)`,
   `$(UAM_DIR)/source`, `$(UAM_DIR)/mesa-imported`, `$(UAM_DIR)/generated`,
   `$(UAM_DIR)/generated/glsl` and `$(UAM_DIR)/generated/glsl/glcpp` to the include path and define

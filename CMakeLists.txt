@@ -52,9 +52,14 @@ target_include_directories(uamlib PRIVATE ${UAM_DIR}/source ${UAM_MESA} ${UAM_GE
 set_target_properties(uamlib PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF CXX_STANDARD 11 CXX_EXTENSIONS OFF
                                         POSITION_INDEPENDENT_CODE ON)
 target_compile_definitions(uamlib PRIVATE "PACKAGE_STRING=\"uam 1.1.0\"" DESKTOP _USE_MATH_DEFINES _GNU_SOURCE
-                                          HAVE_POSIX_MEMALIGN
+                                          $<$<NOT:$<BOOL:${WIN32}>>:HAVE_POSIX_MEMALIGN>
                                           # always: Mesa's asserts abort, and a Debug build of the program must not
                                           NDEBUG)
+# Windows hosts (MinGW): strchrnul from compat/windows.h, aligned memory from
+# _aligned_malloc (PIPE_OS_WINDOWS) instead of posix_memalign.
+if(WIN32)
+  target_compile_options(uamlib PRIVATE -include ${UAM_DIR}/compat/windows.h)
+endif()
 target_compile_options(uamlib PRIVATE -ffunction-sections -fdata-sections -w -O2
                                       $<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" AND NOT DEFINED NX_ROOT AND NOT NINTENDO_SWITCH)
