@@ -526,11 +526,20 @@ lower_ubo_reference_visitor::insert_buffer_access(void *mem_ctx,
 {
    switch (this->buffer_access_type) {
    case ubo_load_access:
-      if (nonconst_offset_align < 16) {
-         /* A vector component or a row-major matrix column picked at run
-          * time.  glsl_to_tgsi reads a uniform block in 16-byte slots and
-          * drops the low 4 bits of a non-constant offset, so the scalar is
-          * picked out of the whole slot that holds it.
+      if (nonconst_offset_align < 16 && !type->is_64bit()) {
+         /* A 32-bit vector component or row-major matrix element picked at
+          * run time: glsl_to_tgsi loads a scalar at a non-constant offset by
+          * its byte address (one constant buffer load), so it is loaded as
+          * it is.
+          */
+         assert(type->is_scalar());
+         base_ir->insert_before(assign(deref->clone(mem_ctx, NULL),
+                                       ubo_load(mem_ctx, type, offset),
+                                       mask));
+      } else if (nonconst_offset_align < 16) {
+         /* A 64-bit one: glsl_to_tgsi reads a uniform block in 16-byte slots
+          * and drops the low 4 bits of a non-constant offset, so the scalar
+          * is picked out of the whole slot that holds it.
           */
          assert(type->is_scalar());
          const unsigned size = type->is_64bit() ? 8 : 4;

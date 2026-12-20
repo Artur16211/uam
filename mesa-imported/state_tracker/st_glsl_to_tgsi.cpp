@@ -2097,7 +2097,14 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
       break;
 
    case ir_binop_ubo_load: {
-      if (ctx->Const.UseSTD430AsDefaultPacking) {
+      /* uam: a 32-bit scalar at a non-constant offset of a uniform block is
+       * loaded by its byte address (LOAD from the constant buffer, one LDC),
+       * whatever the offset's alignment.
+       */
+      ir_constant *uam_block = ir->operands[0]->as_constant();
+      const bool uam_byte_load = uam_block && !ir->operands[1]->as_constant() &&
+         ir->type->is_scalar() && !ir->type->is_64bit();
+      if (ctx->Const.UseSTD430AsDefaultPacking || uam_byte_load) {
          ir_rvalue *block = ir->operands[0];
          ir_rvalue *offset = ir->operands[1];
          ir_constant *const_block = block->as_constant();

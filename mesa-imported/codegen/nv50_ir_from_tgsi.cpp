@@ -2731,6 +2731,23 @@ Converter::handleLOAD(Value *dst0[4])
       ind = fetchSrc(tgsi.getSrc(0).getIndirect(0), 0, 0);
 
    switch (tgsi.getSrc(0).getFile()) {
+   case TGSI_FILE_CONSTBUF: {
+      // uam: a load from a constant buffer by byte address (glsl_to_tgsi's
+      // scalar uniform block loads at a non-constant offset)
+      const int b = r;
+      for (c = 0; c < 4; ++c) {
+         if (!dst0[c])
+            continue;
+         Value *off = NULL;
+         uint32_t addr = tgsi.getSrc(0).getSwizzle(c) * 4;
+         if (tgsi.getSrc(1).getFile() == TGSI_FILE_IMMEDIATE)
+            addr += tgsi.getSrc(1).getValueU32(0, info);
+         else
+            off = fetchSrc(1, 0);
+         mkLoad(TYPE_U32, dst0[c], makeSym(TGSI_FILE_CONSTANT, b, -1, c, addr), off);
+      }
+      break;
+   }
    case TGSI_FILE_BUFFER:
    case TGSI_FILE_MEMORY:
       for (c = 0; c < 4; ++c) {
