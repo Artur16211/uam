@@ -61,9 +61,9 @@ Changes to the compiler for running inside a program, marked `library patch N` i
    rebuilt and freed around every `DekoCompiler` as the tool does. Same bytes, about 20 % less
    compile time.
 
-The codegen fixes a program compiling many shaders in one process needs (`sched` starting at 0x7e0,
-so stall counts do not depend on what the heap held, and no Maxwell dual issue) were already in this
-tree.
+The codegen fix a program compiling many shaders in one process needs (`sched` starting at 0x7e0, so
+stall counts do not depend on what the heap held) was already in this tree. Maxwell dual issue keeps
+its state per program, so it gives the same bytes in one process as the tool.
 
 ## Check
 

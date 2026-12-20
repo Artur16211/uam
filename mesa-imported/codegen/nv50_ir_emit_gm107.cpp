@@ -23,7 +23,6 @@
  */
 
 #include "codegen/nv50_ir_target_gm107.h"
-#include <stdlib.h>
 
 //#define GM107_DEBUG_SCHED_DATA
 
@@ -3848,7 +3847,6 @@ private:
    RegScores *score; // for current BB
    std::vector<RegScores> scoreBoards;
    bool lastDualIssued;
-   int diPairIndex = 0;
    // the barriers the previous instruction set, while they may not be active yet (it issued 1 cycle before)
    int pendingBars = 0;
 
@@ -4143,17 +4141,11 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
       }
    }
 
-   // UAM_DI_ONLY (diagnostics of the experimental dual issue): -2 keeps the instruction moves of the dual issue
-   // pass but marks no pair; n >= 0 marks only the n-th pair of the program
-   static int diOnly = getenv("UAM_DI_ONLY") ? atoi(getenv("UAM_DI_ONLY")) : -1;
-   bool diAllowed = true;
-   if (!lastDualIssued && next && delay <= 1 && diOnly != -1 && targ->canDualIssue(insn, next))
-      diAllowed = diOnly >= 0 && diPairIndex++ == diOnly;
    // A barrier becomes active one clock after the cycle its instruction issued in: the second instruction of a pair,
    // issuing in the cycle after the previous instruction, must not wait on a barrier that instruction set, or it
    // would not wait at all
    bool barrierNotReady = next && insn->prev && insn->prev->bb == insn->bb && (getWtDepBar(next) & pendingBars);
-   if (lastDualIssued || !next || delay > 1 || !diAllowed || barrierNotReady || !targ->canDualIssue(insn, next)) {
+   if (lastDualIssued || !next || delay > 1 || barrierNotReady || !targ->canDualIssue(insn, next)) {
       delay = CLAMP(delay, GM107_MIN_ISSUE_DELAY, GM107_MAX_ISSUE_DELAY);
       lastDualIssued = false;
    } else {
