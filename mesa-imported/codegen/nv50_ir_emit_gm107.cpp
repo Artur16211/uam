@@ -109,6 +109,7 @@ private:
    inline void emitINV(int, const ValueRef &);
 
    void emitEXIT();
+   int32_t flowTargetPos(const FlowInstruction *) const;
    void emitBRA();
    void emitCAL();
    void emitPCNT();
@@ -557,9 +558,7 @@ CodeEmitterGM107::emitBRA()
    emitCond5(0x00, CC_TR);
 
    if (!insn->srcExists(0) || insn->src(0).getFile() != FILE_MEMORY_CONST) {
-      int32_t pos = insn->target.bb->binPos;
-      if (writeIssueDelays && !(pos & 0x1f))
-         pos += 8;
+      const int32_t pos = flowTargetPos(insn);
       if (!insn->absolute)
          emitField(0x14, 24, pos - (codeSize + 8));
       else
@@ -568,6 +567,18 @@ CodeEmitterGM107::emitBRA()
       emitCBUF (0x24, gpr, 20, 16, 0, insn->src(0));
       emitField(0x05, 1, 1);
    }
+}
+
+// uam: the address of a flow instruction's target block. A block that starts on a bundle boundary has its position at
+// the bundle's scheduling word, and the first instruction 8 bytes after it: every branch, call, return, break,
+// continue and reconvergence target must point at that instruction, not at the scheduling word.
+int32_t
+CodeEmitterGM107::flowTargetPos(const FlowInstruction *insn) const
+{
+   int32_t pos = insn->target.bb->binPos;
+   if (writeIssueDelays && !(pos & 0x1f))
+      pos += 8;
+   return pos;
 }
 
 void
@@ -583,14 +594,14 @@ CodeEmitterGM107::emitCAL()
 
    if (!insn->srcExists(0) || insn->src(0).getFile() != FILE_MEMORY_CONST) {
       if (!insn->absolute)
-         emitField(0x14, 24, insn->target.bb->binPos - (codeSize + 8));
+         emitField(0x14, 24, flowTargetPos(insn) - (codeSize + 8));
       else {
          if (insn->builtin) {
             int pcAbs = targGM107->getBuiltinOffset(insn->target.builtin);
             addReloc(RelocEntry::TYPE_BUILTIN, 0, pcAbs, 0xfff00000,  20);
             addReloc(RelocEntry::TYPE_BUILTIN, 1, pcAbs, 0x000fffff, -12);
          } else {
-            emitField(0x14, 32, insn->target.bb->binPos);
+            emitField(0x14, 32, flowTargetPos(insn));
          }
       }
    } else {
@@ -607,7 +618,7 @@ CodeEmitterGM107::emitPCNT()
    emitInsn(0xe2b00000, 0);
 
    if (!insn->srcExists(0) || insn->src(0).getFile() != FILE_MEMORY_CONST) {
-      emitField(0x14, 24, insn->target.bb->binPos - (codeSize + 8));
+      emitField(0x14, 24, flowTargetPos(insn) - (codeSize + 8));
    } else {
       emitCBUF (0x24, -1, 20, 16, 0, insn->src(0));
       emitField(0x05, 1, 1);
@@ -629,7 +640,7 @@ CodeEmitterGM107::emitPBK()
    emitInsn(0xe2a00000, 0);
 
    if (!insn->srcExists(0) || insn->src(0).getFile() != FILE_MEMORY_CONST) {
-      emitField(0x14, 24, insn->target.bb->binPos - (codeSize + 8));
+      emitField(0x14, 24, flowTargetPos(insn) - (codeSize + 8));
    } else {
       emitCBUF (0x24, -1, 20, 16, 0, insn->src(0));
       emitField(0x05, 1, 1);
@@ -651,7 +662,7 @@ CodeEmitterGM107::emitPRET()
    emitInsn(0xe2700000, 0);
 
    if (!insn->srcExists(0) || insn->src(0).getFile() != FILE_MEMORY_CONST) {
-      emitField(0x14, 24, insn->target.bb->binPos - (codeSize + 8));
+      emitField(0x14, 24, flowTargetPos(insn) - (codeSize + 8));
    } else {
       emitCBUF (0x24, -1, 20, 16, 0, insn->src(0));
       emitField(0x05, 1, 1);
@@ -673,7 +684,7 @@ CodeEmitterGM107::emitSSY()
    emitInsn(0xe2900000, 0);
 
    if (!insn->srcExists(0) || insn->src(0).getFile() != FILE_MEMORY_CONST) {
-      emitField(0x14, 24, insn->target.bb->binPos - (codeSize + 8));
+      emitField(0x14, 24, flowTargetPos(insn) - (codeSize + 8));
    } else {
       emitCBUF (0x24, -1, 20, 16, 0, insn->src(0));
       emitField(0x05, 1, 1);
