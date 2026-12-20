@@ -4682,6 +4682,62 @@ schedResultLatency(const Target *targ, const Instruction *a)
    }
 }
 
+// uam: flattening predicates the body of short conditionals but leaves every one a separate block, run one after the
+// other with no branch between them. Each block boundary stops the scheduler, and the scheduling data waits for every
+// dependency barrier on entry to a block. A block whose predecessors all fall into it from the blocks just merged
+// (no branch other than a fall-through to it, which goes) is moved into them.
+class PostRaMergeChains : public Pass
+{
+private:
+   virtual bool visit(Function *);
+};
+
+bool
+PostRaMergeChains::visit(Function *fn)
+{
+   std::vector<BasicBlock *> order;
+   for (IteratorRef it = fn->cfg.iteratorCFG(); !it->end(); it->next())
+      order.push_back(BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get())));
+   BasicBlock *cur = NULL;
+   std::set<BasicBlock *> chain;
+   for (size_t b = 0; b < order.size(); ++b) {
+      BasicBlock *bb = order[b];
+      bool merge = cur != NULL;
+      Instruction *exit = cur ? cur->getExit() : NULL;
+      Instruction *fallBra = NULL;
+      if (merge && exit && exit->asFlow()) {
+         if (exit->op == OP_BRA && exit->predSrc < 0 && !exit->join && !exit->fixed && exit->asFlow()->target.bb == bb)
+            fallBra = exit;
+         else
+            merge = false;
+      }
+      if (merge)
+         for (Graph::EdgeIterator ei = bb->cfg.incident(); !ei.end(); ei.next())
+            if (!chain.count(BasicBlock::get(ei.getNode())) || ei.getType() == Graph::Edge::BACK)
+               merge = false;
+      if (merge)
+         for (Instruction *i = bb->getEntry(); i; i = i->next)
+            if (i->join || i->op == OP_JOIN || i->op == OP_PHI)
+               merge = false;
+      if (!merge) {
+         cur = bb;
+         chain.clear();
+         chain.insert(bb);
+         continue;
+      }
+      if (fallBra)
+         delete_Instruction(prog, fallBra);
+      Instruction *next;
+      for (Instruction *i = bb->getEntry(); i; i = next) {
+         next = i->next;
+         bb->remove(i);
+         cur->insertTail(i);
+      }
+      chain.insert(bb);
+   }
+   return true;
+}
+
 // uam: after flattening, every if on the same boolean converts it to a predicate again: ISETP p0, r5, 0 repeated
 // once per branch, each a full predicate latency. An instruction without side effects that repeats an earlier one
 // (same operation, sources and destination registers), with none of those written in between, is dropped. Flattened
@@ -4973,6 +5029,7 @@ Program::optimizePostRA(int level)
    RUN_PASS(2, FlatteningPass, run);
    RUN_PASS(2, PostRaLoadPropagation, run);
    RUN_PASS(2, PostRaCopyElim, run);
+   RUN_PASS(2, PostRaMergeChains, run);
    RUN_PASS(2, PostRaRedundantElim, run);
    RUN_PASS(2, PostRaScheduler, run);
    RUN_PASS(2, PostRADualIssue, run);
