@@ -409,6 +409,8 @@ void DekoCompiler::GenerateHeaders()
 	m_dkph.entrypoint = m_stage != pipeline_stage_compute ? s_shaderStartOffset : 0;
 	m_dkph.num_gprs = m_info.bin.maxGPR + 1;
 	if (m_dkph.num_gprs < 4) m_dkph.num_gprs = 4;
+	if (m_stage == pipeline_stage_vertex && !m_info.prop.vp.usesDrawParameters)
+		m_dkph.reserved |= DkshProgramFlag_NoDrawParameters;
 
 	if (m_dataSize)
 	{
