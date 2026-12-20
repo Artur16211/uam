@@ -3902,7 +3902,7 @@ private:
    // RET instructions that leave the function (no PRET region around them)
    std::unordered_set<const Instruction *> exitRets;
 
-   static void addRegBits(const Value *v, uint32_t *m);
+   static void addRegBits(const Value *v, int size, uint32_t *m);
    static void insnRegBits(const Instruction *insn, uint32_t *reads, uint32_t *writes);
    bool computeBarrierFlow(Function *);
    int verifyBarriers(Function *);
@@ -4568,7 +4568,7 @@ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb, const BarMasks &in, boo
 }
 
 void
-SchedDataCalculatorGM107::addRegBits(const Value *v, uint32_t *m)
+SchedDataCalculatorGM107::addRegBits(const Value *v, int size, uint32_t *m)
 {
    if (!v)
       return;
@@ -4577,7 +4577,7 @@ SchedDataCalculatorGM107::addRegBits(const Value *v, uint32_t *m)
       const int id = v->reg.data.id;
       if (id < 0 || id >= 255)
          return;
-      const int n = MAX2(1, v->reg.size / 4);
+      const int n = MAX2(1, size / 4);
       for (int r = id; r < id + n && r < 255; ++r)
          m[r / 32] |= 1u << (r % 32);
       return;
@@ -4598,13 +4598,15 @@ void
 SchedDataCalculatorGM107::insnRegBits(const Instruction *insn, uint32_t *reads, uint32_t *writes)
 {
    for (int s = 0; insn->srcExists(s); ++s) {
-      addRegBits(insn->src(s).rep(), reads);
+      // the register comes from the representative (what is emitted); the size from the value itself: a value
+      // coalesced into a vector has the whole vector as representative but only covers its own registers
+      addRegBits(insn->src(s).rep(), insn->getSrc(s)->reg.size, reads);
       for (int d = 0; d < 2; ++d)
          if (insn->src(s).isIndirect(d))
-            addRegBits(insn->getIndirect(s, d), reads);
+            addRegBits(insn->getIndirect(s, d), insn->getIndirect(s, d)->reg.size, reads);
    }
    for (int d = 0; insn->defExists(d); ++d)
-      addRegBits(insn->def(d).rep(), writes);
+      addRegBits(insn->def(d).rep(), insn->getDef(d)->reg.size, writes);
 }
 
 bool
@@ -4831,8 +4833,24 @@ SchedDataCalculatorGM107::verifyBarriers(Function *func)
             ++hazards;
             fprintf(stderr, "BARRIER HAZARD bb %i insn %i op %i bar %i reg %i\n", cur.block, insn->serial, (int)insn->op,
                     badBar, badReg);
-            if (getenv("UAM_VERIFY_BARRIERS")[0] == '2')
-               insn->print();
+            if (getenv("UAM_VERIFY_BARRIERS")[0] == '2') {
+               for (Instruction *d = func->bbArray[cur.block]->getEntry(); d; d = d->next) {
+                  fprintf(stderr, "%s%4i op %3i wr %i rd %i wt %02x st %2i |", d == insn ? "=>" : "  ", d->serial,
+                          (int)d->op, getWrDepBar(d), getRdDepBar(d), getWtDepBar(d), getStall(d));
+                  for (int k = 0; d->defExists(k); ++k)
+                     fprintf(stderr, " d%c%i/%i", "rpfx"[d->def(k).getFile() == FILE_GPR ? 0 :
+                             d->def(k).getFile() == FILE_PREDICATE ? 1 : d->def(k).getFile() == FILE_FLAGS ? 2 : 3],
+                             d->def(k).rep()->reg.data.id, d->def(k).rep()->reg.size);
+                  for (int k = 0; d->defExists(k); ++k)
+                     fprintf(stderr, " [own %i/%i]", d->getDef(k)->reg.data.id, d->getDef(k)->reg.size);
+                  for (int k = 0; d->srcExists(k); ++k)
+                     fprintf(stderr, " s%c%i/%i", "rpfcx"[d->src(k).getFile() == FILE_GPR ? 0 :
+                             d->src(k).getFile() == FILE_PREDICATE ? 1 : d->src(k).getFile() == FILE_FLAGS ? 2 :
+                             d->src(k).getFile() == FILE_IMMEDIATE ? 4 : 3],
+                             d->src(k).rep()->reg.data.id, d->src(k).rep()->reg.size);
+                  fprintf(stderr, "\n");
+               }
+            }
          }
          if (wr < 6) {
             bars.live |= 1 << wr;
