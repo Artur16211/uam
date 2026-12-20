@@ -3901,6 +3901,90 @@ private:
    DLList ops[OP_LAST + 1];
 };
 
+// uam: the translator interpolates a fragment input where each instruction reads it, and CSE only merges copies
+// within a block, so an input read in several blocks was interpolated again in each. An interpolation that occurs
+// more than once (same input, mode and w, no indirect address, not predicated) is done once in the entry block and
+// every copy uses that value.
+class MergeInterpolations : public Pass
+{
+private:
+   virtual bool visit(Function *);
+};
+
+static bool
+sameInterpolation(const Instruction *a, const Instruction *b)
+{
+   if (a->op != b->op || a->ipa != b->ipa || a->dType != b->dType || a->subOp != b->subOp)
+      return false;
+   const Symbol *sa = a->getSrc(0)->asSym(), *sb = b->getSrc(0)->asSym();
+   if (!sa || !sb || sa->reg.file != sb->reg.file || sa->reg.data.offset != sb->reg.data.offset ||
+       sa->reg.fileIndex != sb->reg.fileIndex)
+      return false;
+   return a->op != OP_PINTERP || a->getSrc(1) == b->getSrc(1);
+}
+
+static bool
+mergeableInterpolation(const Instruction *i)
+{
+   if ((i->op != OP_LINTERP && i->op != OP_PINTERP) || i->predSrc >= 0 || i->src(0).isIndirect(0) ||
+       !i->getSrc(0)->asSym() || i->defExists(1))
+      return false;
+   // an offset or sample source (interpolateAtOffset/AtSample) is not compared: leave those alone
+   if (i->op == OP_LINTERP && i->srcExists(1))
+      return false;
+   if (i->op == OP_PINTERP) {
+      if (!i->srcExists(1) || i->srcExists(2))
+         return false;
+      // w must be available at the end of the entry block
+      const Instruction *w = i->getSrc(1)->getUniqueInsn();
+      if (!w || w->bb != BasicBlock::get(i->bb->getFunction()->cfg.getRoot()))
+         return false;
+   }
+   return true;
+}
+
+bool
+MergeInterpolations::visit(Function *fn)
+{
+   if (prog->getType() != Program::TYPE_FRAGMENT)
+      return true;
+   BasicBlock *entry = BasicBlock::get(fn->cfg.getRoot());
+   std::vector<Instruction *> all;
+   for (IteratorRef it = fn->cfg.iteratorDFS(false); !it->end(); it->next()) {
+      BasicBlock *bb = BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get()));
+      for (Instruction *i = bb->getEntry(); i; i = i->next)
+         if (mergeableInterpolation(i))
+            all.push_back(i);
+   }
+   std::vector<bool> gone(all.size(), false);
+   for (size_t a = 0; a < all.size(); ++a) {
+      if (gone[a])
+         continue;
+      std::vector<size_t> same;
+      for (size_t b = a + 1; b < all.size(); ++b)
+         if (!gone[b] && sameInterpolation(all[a], all[b]))
+            same.push_back(b);
+      if (same.empty())
+         continue;
+      Instruction *keep = all[a];
+      if (keep->bb != entry) {
+         keep->bb->remove(keep);
+         Instruction *exit = entry->getExit();
+         if (exit && exit->asFlow())
+            entry->insertBefore(exit, keep);
+         else
+            entry->insertTail(keep);
+      }
+      for (size_t k = 0; k < same.size(); ++k) {
+         Instruction *dup = all[same[k]];
+         dup->def(0).replace(keep->getDef(0), false);
+         delete_Instruction(prog, dup);
+         gone[same[k]] = true;
+      }
+   }
+   return true;
+}
+
 class GlobalCSE : public Pass
 {
 private:
@@ -4717,6 +4801,7 @@ Program::optimizeSSA(int level)
    RUN_PASS(1, CopyPropagation, run);
    RUN_PASS(1, MergeSplits, run);
    RUN_PASS(2, GlobalCSE, run);
+   RUN_PASS(2, MergeInterpolations, run);
    RUN_PASS(1, LocalCSE, run);
    RUN_PASS(2, AlgebraicOpt, run);
    RUN_PASS(2, ModifierFolding, run); // before load propagation -> less checks
