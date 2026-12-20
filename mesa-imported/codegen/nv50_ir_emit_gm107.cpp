@@ -5041,11 +5041,171 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
  * main
  ******************************************************************************/
 
+// uam: once the blocks are laid out, branches left by the earlier passes that do nothing or only lead to another
+// jump: a branch to the next instruction goes away, a branch to an EXIT becomes that EXIT (keeping its predicate),
+// a branch to an unconditional branch takes its target. The CFG is not updated; the scheduling pass takes the
+// successors from the instructions.
+static Instruction *
+firstInsnFrom(Function *func, int idx)
+{
+   for (; idx < func->bbCount; ++idx)
+      if (func->bbArray[idx]->getEntry())
+         return func->bbArray[idx]->getEntry();
+   return NULL;
+}
+
+// uam: an early return in main is PRET at the entry and RET to the shared epilogue (output moves, EXIT). After
+// register allocation each RET can be replaced by a copy of a short epilogue, predicated like the RET, ending in
+// EXIT: no return stack, no jump, and the returning threads leave at once. The PRET goes when no RET is left.
+static void
+inlineEarlyReturns(Function *func, const std::unordered_map<const BasicBlock *, int> &index)
+{
+   if (getenv("UAM_NO_RET_INLINE"))
+      return;
+   const Target *targ = func->getProgram()->getTarget();
+   Instruction *pret = NULL;
+   int nPret = 0;
+   std::vector<Instruction *> rets;
+   for (int b = 0; b < func->bbCount; ++b)
+      for (Instruction *insn = func->bbArray[b]->getEntry(); insn; insn = insn->next) {
+         if (insn->op == OP_PRERET) {
+            pret = insn;
+            ++nPret;
+         } else if (insn->op == OP_RET) {
+            rets.push_back(insn);
+         } else if (insn->op == OP_CALL || insn->op == OP_PRECONT || insn->op == OP_PREBREAK) {
+            return; // keep it simple: only straight returns in a function without calls or loops on the stack
+         }
+      }
+   if (nPret != 1 || rets.empty() || pret->getPredicate() || !pret->asFlow()->target.bb)
+      return;
+   auto it = index.find(pret->asFlow()->target.bb);
+   if (it == index.end())
+      return;
+
+   // the epilogue: from the PRET target to the first EXIT, plain instructions only
+   std::vector<Instruction *> epi;
+   bool complete = false;
+   for (int k = it->second; k < func->bbCount && !complete; ++k)
+      for (Instruction *insn = func->bbArray[k]->getEntry(); insn; insn = insn->next) {
+         if (insn->getPredicate() || insn->asFlow() || insn->isPseudo())
+            return;
+         if (insn->op == OP_RET || insn->op == OP_JOIN)
+            return;
+         epi.push_back(insn);
+         if (insn->op == OP_EXIT) {
+            complete = true;
+            break;
+         }
+      }
+   if (!complete || epi.size() > 12)
+      return;
+
+   size_t replaced = 0;
+   for (Instruction *ret : rets) {
+      Value *pred = ret->getPredicate();
+      bool ok = true;
+      if (pred) {
+         if (ret->cc != CC_P && ret->cc != CC_NOT_P)
+            ok = false;
+         for (Instruction *e : epi) {
+            if (!ok)
+               break;
+            if (!targ->mayPredicate(e, pred))
+               ok = false;
+            for (int d = 0; e->defExists(d) && ok; ++d)
+               if (e->getDef(d)->reg.file == FILE_PREDICATE &&
+                   e->def(d).rep()->reg.data.id == ret->src(ret->predSrc).rep()->reg.data.id)
+                  ok = false;
+         }
+      }
+      if (!ok)
+         continue;
+      for (Instruction *e : epi) {
+         Instruction *c = cloneForward(func, e);
+         if (pred)
+            c->setPredicate(ret->cc, pred);
+         c->encSize = e->encSize;
+         ret->bb->insertBefore(ret, c);
+      }
+      ret->bb->remove(ret);
+      ++replaced;
+   }
+   if (replaced == rets.size())
+      pret->bb->remove(pret);
+}
+
+static void
+cleanupBranches(Function *func)
+{
+   std::unordered_map<const BasicBlock *, int> index;
+   for (int i = 0; i < func->bbCount; ++i)
+      index[func->bbArray[i]] = i;
+
+   bool changed = true;
+   for (int round = 0; changed && round < 8; ++round) {
+      changed = false;
+      for (int b = 0; b < func->bbCount; ++b) {
+         BasicBlock *bb = func->bbArray[b];
+         Instruction *next;
+         for (Instruction *insn = bb->getEntry(); insn; insn = next) {
+            next = insn->next;
+            if (insn->op != OP_BRA)
+               continue;
+            FlowInstruction *f = insn->asFlow();
+            if (!f || f->indirect || !f->target.bb || f->absolute || f->limit)
+               continue;
+            auto it = index.find(f->target.bb);
+            if (it == index.end())
+               continue;
+            Instruction *t = firstInsnFrom(func, it->second);
+            Instruction *after = insn->next ? insn->next : firstInsnFrom(func, b + 1);
+            if (t == after) {
+               bb->remove(insn);
+               changed = true;
+               continue;
+            }
+            if (!t || t == insn || t->getPredicate())
+               continue;
+            if (t->op == OP_EXIT) {
+               f->op = OP_EXIT;
+               f->target.bb = NULL;
+               changed = true;
+            } else if (t->op == OP_BRA) {
+               const FlowInstruction *tf = t->asFlow();
+               if (tf && !tf->indirect && tf->target.bb && !tf->absolute && !tf->limit &&
+                   tf->target.bb != f->target.bb && index.count(tf->target.bb)) {
+                  f->target.bb = tf->target.bb;
+                  changed = true;
+               }
+            }
+         }
+      }
+   }
+
+   inlineEarlyReturns(func, index);
+
+   // positions and sizes after the removals
+   uint32_t pos = func->binPos;
+   for (int b = 0; b < func->bbCount; ++b) {
+      BasicBlock *bb = func->bbArray[b];
+      uint32_t size = 0;
+      for (Instruction *insn = bb->getEntry(); insn; insn = insn->next)
+         size += insn->encSize;
+      bb->binPos = pos;
+      bb->binSize = size;
+      pos += size;
+   }
+   func->binSize = pos - func->binPos;
+}
+
 void
 CodeEmitterGM107::prepareEmission(Function *func)
 {
    SchedDataCalculatorGM107 sched(targGM107);
    CodeEmitter::prepareEmission(func);
+   if (!getenv("UAM_NO_BRANCH_CLEANUP"))
+      cleanupBranches(func);
    sched.run(func, true, true);
 }
 
