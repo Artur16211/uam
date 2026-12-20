@@ -21,6 +21,7 @@
  */
 
 #include "codegen/nv50_ir.h"
+#include <map>
 #include "codegen/nv50_ir_target.h"
 #include "codegen/nv50_ir_build_util.h"
 
@@ -3606,6 +3607,85 @@ PostRaLoadPropagation::visit(Instruction *i)
 
 // =============================================================================
 
+// uam: after register allocation, drops a 32-bit MOV whose destination already holds the same register's value or the
+// same immediate, from an earlier MOV of the block not clobbered since. Texture instructions read their coordinates
+// from consecutive registers, so the allocator copies each coordinate into place; consecutive fetches that share
+// coordinates then copied them again.
+class PostRaCopyElim : public Pass
+{
+private:
+   virtual bool visit(BasicBlock *);
+
+   std::map<int32_t, uint64_t> holds; // GPR -> the GPR or (1 << 32 | immediate) it is a copy of
+   void forget(int32_t reg);
+};
+
+void
+PostRaCopyElim::forget(int32_t reg)
+{
+   holds.erase(reg);
+   for (std::map<int32_t, uint64_t>::iterator it = holds.begin(); it != holds.end();) {
+      if (it->second == (uint64_t)(uint32_t)reg)
+         holds.erase(it++);
+      else
+         ++it;
+   }
+}
+
+static bool
+post_ra_copy_key(const Instruction *i, int32_t *dst, uint64_t *key)
+{
+   if (i->op != OP_MOV || i->predSrc >= 0 || i->defExists(1) || !i->srcExists(0) || i->src(0).mod ||
+       i->src(0).isIndirect(0) || i->getDef(0)->reg.file != FILE_GPR || i->getDef(0)->reg.size != 4 ||
+       typeSizeof(i->dType) != 4)
+      return false;
+   const Value *s = i->getSrc(0);
+   if (s->reg.file == FILE_GPR && s->reg.size == 4)
+      *key = (uint32_t)s->reg.data.id;
+   else if (s->reg.file == FILE_IMMEDIATE)
+      *key = (UINT64_C(1) << 32) | s->reg.data.u32;
+   else
+      return false;
+   *dst = i->getDef(0)->reg.data.id;
+   return true;
+}
+
+bool
+PostRaCopyElim::visit(BasicBlock *bb)
+{
+   holds.clear();
+   Instruction *next;
+   for (Instruction *i = bb->getEntry(); i; i = next) {
+      next = i->next;
+      int32_t dst;
+      uint64_t key;
+      if (post_ra_copy_key(i, &dst, &key)) {
+         std::map<int32_t, uint64_t>::iterator it = holds.find(dst);
+         if (key == (uint64_t)(uint32_t)dst || (it != holds.end() && it->second == key)) {
+            delete_Instruction(prog, i);
+            continue;
+         }
+         forget(dst);
+         holds[dst] = key;
+         continue;
+      }
+      if (i->op == OP_CALL || i->asFlow()) {
+         holds.clear();
+         continue;
+      }
+      for (int d = 0; i->defExists(d); ++d) {
+         const Value *v = i->getDef(d);
+         if (v->reg.file != FILE_GPR)
+            continue;
+         for (int k = 0; k < (v->reg.size + 3) / 4; ++k)
+            forget(v->reg.data.id + k);
+      }
+   }
+   return true;
+}
+
+// =============================================================================
+
 // Common subexpression elimination. Stupid O^2 implementation.
 class LocalCSE : public Pass
 {
@@ -4196,6 +4276,7 @@ Program::optimizePostRA(int level)
 {
    RUN_PASS(2, FlatteningPass, run);
    RUN_PASS(2, PostRaLoadPropagation, run);
+   RUN_PASS(2, PostRaCopyElim, run);
    RUN_PASS(2, PostRADualIssue, run);
 
    return true;
