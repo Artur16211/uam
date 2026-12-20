@@ -2385,6 +2385,9 @@ private:
    void handleADD(Instruction *);
    void handleMULMAD(Instruction *);
    bool tryADDToSHLADD(Instruction *);
+   bool tryRecombineShifts(Instruction *);
+   bool tryRecombineSHLADD(Instruction *);
+   void handleSHL(Instruction *);
 
    BuildUtil bld;
 };
@@ -2398,8 +2401,202 @@ LateAlgebraicOpt::handleADD(Instruction *add)
    if (src0->reg.file != FILE_GPR || src1->reg.file != FILE_GPR)
       return;
 
+   if (tryRecombineShifts(add))
+      return;
+
    if (prog->getTarget()->isOpSupported(OP_SHLADD, add->dType))
       tryADDToSHLADD(add);
+}
+
+// the immediate shift of a 32-bit integer shift instruction without modifiers or flags, or -1
+static int
+plainShift(const Instruction *i, operation op)
+{
+   ImmediateValue imm;
+   if (!i || i->op != op || typeSizeof(i->dType) != 4 || isFloatType(i->dType) || i->subOp || i->usesFlags() ||
+       i->src(0).mod || i->predSrc >= 0 || !i->src(1).getImmediate(imm) || imm.reg.data.u32 > 31)
+      return -1;
+   return imm.reg.data.u32;
+}
+
+// uam: ADD(SHL(SHR(x, k), k + j), SHL(AND(x, 2^k - 1), j)) -> SHL(x, j), with SHL(.., 0) meaning no shift: the
+// address of v[i >> 2][i & 3] (a vec4 array element's component picked at run time) is i * 4, not three
+// instructions more. (x >> k) << k is x with its low k bits cleared, for a logical or an arithmetic shift.
+// whether i takes the low k bits of x: AND(x, 2^k - 1), an unsigned extract of x's low k bits, or an unsigned
+// extract of k bits at p of y when x is SHR(y, p)
+static bool
+takesLowBits(Instruction *i, int k, Value *x)
+{
+   ImmediateValue m;
+   if (!i || !x || typeSizeof(i->dType) != 4 || i->usesFlags() || i->predSrc >= 0 || i->src(0).mod ||
+       (i->srcExists(1) && i->src(1).mod))
+      return false;
+   if (i->op == OP_AND)
+      return (i->src(1).getImmediate(m) && m.reg.data.u32 == (1u << k) - 1 && i->getSrc(0) == x) ||
+             (i->src(0).getImmediate(m) && m.reg.data.u32 == (1u << k) - 1 && i->getSrc(1) == x);
+   if (i->op != OP_EXTBF || isSignedType(i->dType) || i->subOp || !i->src(1).getImmediate(m) ||
+       (m.reg.data.u32 >> 8) != (uint32_t)k)
+      return false;
+   const int p = m.reg.data.u32 & 0xff;
+   if (p == 0)
+      return i->getSrc(0) == x;
+   Instruction *shr = x->getUniqueInsn();
+   return plainShift(shr, OP_SHR) == p && shr->getSrc(0) == i->getSrc(0) && !isSignedType(shr->dType);
+}
+
+// uam: SHLADD(SHR(x, k), k + j, SHL(low k bits of x, j)) -> SHL(x, j), the SHLADD form of tryRecombineShifts
+bool
+LateAlgebraicOpt::tryRecombineSHLADD(Instruction *i)
+{
+   ImmediateValue s;
+   if (i->usesFlags() || i->saturate || i->predSrc >= 0 || typeSizeof(i->dType) != 4 || i->src(0).mod ||
+       i->src(2).mod || !i->src(1).getImmediate(s))
+      return false;
+   Instruction *shr = i->getSrc(0)->getUniqueInsn();
+   const int k = plainShift(shr, OP_SHR);
+   if (k <= 0)
+      return false;
+   Instruction *lo = i->getSrc(2)->getUniqueInsn();
+   int j = 0;
+   const int loShift = plainShift(lo, OP_SHL);
+   if (loShift >= 0) {
+      j = loShift;
+      lo = lo->getSrc(0)->getUniqueInsn();
+   }
+   Value *x = shr->getSrc(0);
+   if (!takesLowBits(lo, k, x) || (int)s.reg.data.u32 != k + j)
+      return false;
+   i->dType = i->sType = TYPE_U32;
+   i->setSrc(2, NULL);
+   i->setSrc(0, x);
+   if (j) {
+      i->op = OP_SHL;
+      i->setSrc(1, new_ImmediateValue(prog, (uint32_t)j));
+      handleSHL(i);
+   } else {
+      i->op = OP_MOV;
+      i->setSrc(1, NULL);
+   }
+   return true;
+}
+
+bool
+LateAlgebraicOpt::tryRecombineShifts(Instruction *add)
+{
+   if (add->saturate || add->usesFlags() || typeSizeof(add->dType) != 4 || isFloatType(add->dType) ||
+       add->src(0).mod || add->src(1).mod || add->predSrc >= 0)
+      return false;
+   for (int s = 0; s < 2; ++s) {
+      Instruction *hi = add->getSrc(s)->getUniqueInsn();
+      Instruction *lo = add->getSrc(!s)->getUniqueInsn();
+      const int hiShift = plainShift(hi, OP_SHL);
+      if (hiShift < 0)
+         continue;
+      Instruction *shr = hi->getSrc(0)->getUniqueInsn();
+      const int k = plainShift(shr, OP_SHR);
+      if (k <= 0)
+         continue;
+      int j = 0;
+      Instruction *andi = lo;
+      const int loShift = plainShift(lo, OP_SHL);
+      if (loShift >= 0) {
+         j = loShift;
+         andi = lo->getSrc(0)->getUniqueInsn();
+      }
+      Value *x = shr->getSrc(0);
+      if (hiShift != k + j || !takesLowBits(andi, k, x))
+         continue;
+      if (j) {
+         add->op = OP_SHL;
+         add->setSrc(0, x);
+         add->setSrc(1, new_ImmediateValue(prog, (uint32_t)j));
+      } else {
+         add->op = OP_MOV;
+         add->setSrc(0, x);
+         add->setSrc(1, NULL);
+      }
+      add->dType = add->sType = TYPE_U32;
+      if (add->op == OP_SHL)
+         handleSHL(add);
+      return true;
+   }
+   return false;
+}
+
+// whether the low k bits of a 32-bit integer value are known to be zero
+static bool
+lowBitsZero(Value *v, int k, int depth)
+{
+   ImmediateValue imm;
+   if (v->asImm())
+      return (v->reg.data.u32 & ((1u << k) - 1)) == 0;
+   Instruction *i = v->getUniqueInsn();
+   if (!i || depth > 8 || i->predSrc >= 0 || typeSizeof(i->dType) != 4 || isFloatType(i->dType) ||
+       i->src(0).mod || (i->srcExists(1) && i->src(1).mod))
+      return false;
+   switch (i->op) {
+   case OP_SHL:
+      return i->src(1).getImmediate(imm) && (int)imm.reg.data.u32 >= k;
+   case OP_ADD:
+   case OP_SUB:
+      return !i->usesFlags() && !i->saturate && lowBitsZero(i->getSrc(0), k, depth + 1) &&
+             lowBitsZero(i->getSrc(1), k, depth + 1);
+   case OP_AND:
+      return lowBitsZero(i->getSrc(0), k, depth + 1) || lowBitsZero(i->getSrc(1), k, depth + 1);
+   case OP_SHLADD:
+      return i->src(1).getImmediate(imm) && (int)imm.reg.data.u32 >= k && lowBitsZero(i->getSrc(2), k, depth + 1);
+   case OP_MOV:
+      return lowBitsZero(i->getSrc(0), k, depth + 1);
+   default:
+      return false;
+   }
+}
+
+// uam: SHL(ADD(a, c), k) -> ADD(SHL(a, k), c << k), so that the constant can become a load's offset, and
+// SHL(SHR(x, k), k) -> x when the low k bits of x are known to be zero (AND(x, ~(2^k - 1)) otherwise): the decompiled
+// form of a byte address turned into a word index and back.
+void
+LateAlgebraicOpt::handleSHL(Instruction *shl)
+{
+   const int k = plainShift(shl, OP_SHL);
+   if (k <= 0 || shl->saturate)
+      return;
+   Instruction *src = shl->getSrc(0)->getUniqueInsn();
+   if (!src)
+      return;
+   ImmediateValue c;
+   if (src->op == OP_ADD && typeSizeof(src->dType) == 4 && !isFloatType(src->dType) && !src->usesFlags() &&
+       !src->saturate && src->predSrc < 0 && !src->src(0).mod && !src->src(1).mod) {
+      int a = -1;
+      if (src->src(1).getImmediate(c))
+         a = 0;
+      else if (src->src(0).getImmediate(c))
+         a = 1;
+      if (a >= 0) {
+         bld.setPosition(shl, false);
+         Instruction *t = bld.mkOp2(OP_SHL, TYPE_U32, bld.getSSA(), src->getSrc(a), bld.mkImm((uint32_t)k));
+         handleSHL(t);
+         shl->op = OP_ADD;
+         shl->dType = shl->sType = TYPE_U32;
+         shl->setSrc(0, t->getDef(0));
+         shl->setSrc(1, bld.mkImm(c.reg.data.u32 << k));
+         return;
+      }
+   }
+   if (plainShift(src, OP_SHR) == k) {
+      Value *x = src->getSrc(0);
+      shl->dType = shl->sType = TYPE_U32;
+      if (lowBitsZero(x, k, 0)) {
+         shl->op = OP_MOV;
+         shl->setSrc(0, x);
+         shl->setSrc(1, NULL);
+      } else {
+         bld.setPosition(shl, false);
+         shl->op = OP_AND;
+         shl->setSrc(0, x);
+         shl->setSrc(1, bld.mkImm(~((1u << k) - 1)));
+      }
+   }
 }
 
 // ADD(SHL(a, b), c) -> SHLADD(a, b, c)
@@ -2499,6 +2696,12 @@ LateAlgebraicOpt::visit(Instruction *i)
    switch (i->op) {
    case OP_ADD:
       handleADD(i);
+      break;
+   case OP_SHL:
+      handleSHL(i);
+      break;
+   case OP_SHLADD:
+      tryRecombineSHLADD(i);
       break;
    case OP_MUL:
    case OP_MAD:
