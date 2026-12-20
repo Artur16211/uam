@@ -3966,19 +3966,39 @@ MergeInterpolations::visit(Function *fn)
             same.push_back(b);
       if (same.empty())
          continue;
-      // the copy kept goes where it precedes every other copy and its uses: right after w's definition, or at the
-      // head of the entry block (a copy already in the entry block may come before the kept one's old place)
-      Instruction *keep = all[a];
-      keep->bb->remove(keep);
-      if (keep->op == OP_PINTERP)
-         entry->insertAfter(keep->getSrc(1)->getUniqueInsn(), keep);
-      else
-         entry->insertHead(keep);
+      // keep a copy where it already precedes every other copy and its uses, so nothing else moves: the first one in
+      // the block when all are in one block, else the first one in the entry block; with none there, the first copy
+      // moves to the end of the entry block (before its branch), which dominates the others
+      same.push_back(a);
+      BasicBlock *home = all[a]->bb;
+      bool oneBlock = true, inEntry = false;
+      for (size_t k = 0; k < same.size(); ++k) {
+         oneBlock &= all[same[k]]->bb == home;
+         inEntry |= all[same[k]]->bb == entry;
+      }
+      BasicBlock *from = oneBlock ? home : inEntry ? entry : NULL;
+      Instruction *keep = NULL;
+      if (from) {
+         for (Instruction *i = from->getEntry(); i && !keep; i = i->next)
+            for (size_t k = 0; k < same.size(); ++k)
+               if (all[same[k]] == i)
+                  keep = i;
+      } else {
+         keep = all[a];
+         keep->bb->remove(keep);
+         Instruction *exit = entry->getExit();
+         if (exit && exit->asFlow())
+            entry->insertBefore(exit, keep);
+         else
+            entry->insertTail(keep);
+      }
       for (size_t k = 0; k < same.size(); ++k) {
          Instruction *dup = all[same[k]];
+         gone[same[k]] = true;
+         if (dup == keep)
+            continue;
          dup->def(0).replace(keep->getDef(0), false);
          delete_Instruction(prog, dup);
-         gone[same[k]] = true;
       }
    }
    return true;
