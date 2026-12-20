@@ -1,6 +1,8 @@
 #include "compiler_iface.h"
 #include <getopt.h>
 
+namespace nv50_ir { extern bool uam_gm107_dual_issue; } // nv50_ir_target_gm107.cpp
+
 static int usage(const char* prog)
 {
 	fprintf(stderr,
@@ -13,6 +15,8 @@ static int usage(const char* prog)
 		"                     (vert, tess_ctrl, tess_eval, geom, frag, comp)\n"
 		"  -n, --nvn          Lays the buffers out as NVN's driver does, for a program run\n"
 		"                     through a game's NVN rather than deko3d\n"
+		"  -d, --dual-issue   Experimental: pairs instructions for dual issue (rules known to be\n"
+		"                     incomplete; compare the output against the default first)\n"
 		"  -v, --version      Displays version information\n"
 		, prog);
 	return EXIT_FAILURE;
@@ -30,13 +34,14 @@ int main(int argc, char* argv[])
 		{ "tgsi",    required_argument, NULL, 't' },
 		{ "stage",   required_argument, NULL, 's' },
 		{ "nvn",     no_argument,       NULL, 'n' },
+		{ "dual-issue", no_argument,    NULL, 'd' },
 		{ "help",    no_argument,       NULL, '?' },
 		{ "version", no_argument,       NULL, 'v' },
 		{ NULL, 0, NULL, 0 }
 	};
 
 	int opt, optidx = 0;
-	while ((opt = getopt_long(argc, argv, "o:r:t:s:n?v", long_options, &optidx)) != -1)
+	while ((opt = getopt_long(argc, argv, "o:r:t:s:nd?v", long_options, &optidx)) != -1)
 	{
 		switch (opt)
 		{
@@ -45,6 +50,7 @@ int main(int argc, char* argv[])
 			case 't': tgsiFile = optarg; break;
 			case 's': stageName = optarg; break;
 			case 'n': nvn = true; break;
+			case 'd': nv50_ir::uam_gm107_dual_issue = true; break;
 			case '?': usage(argv[0]); return EXIT_SUCCESS;
 			case 'v': printf("%s - Built on %s %s\n", PACKAGE_STRING, __DATE__, __TIME__); return EXIT_SUCCESS;
 			default:  return usage(argv[0]);
