@@ -4682,6 +4682,154 @@ schedResultLatency(const Target *targ, const Instruction *a)
    }
 }
 
+// uam: whether a 32-bit integer value is a boolean, 0 or ~0: a comparison's integer result or logic on booleans
+static bool
+isBoolValue(Value *v, int depth)
+{
+   Instruction *i = v->getUniqueInsn();
+   if (!i || depth > 6 || typeSizeof(i->dType) != 4 || i->predSrc >= 0)
+      return false;
+   switch (i->op) {
+   case OP_SET: case OP_SET_AND: case OP_SET_OR: case OP_SET_XOR:
+      return i->defExists(0) && i->getDef(0)->reg.file == FILE_GPR && !isFloatType(i->dType);
+   case OP_AND: case OP_OR: case OP_XOR:
+      return !i->src(0).mod && !i->src(1).mod && isBoolValue(i->getSrc(0), depth + 1) &&
+             isBoolValue(i->getSrc(1), depth + 1);
+   case OP_NOT:
+      return !i->src(0).mod && isBoolValue(i->getSrc(0), depth + 1);
+   case OP_MOV:
+      return isBoolValue(i->getSrc(0), depth + 1);
+   default:
+      return false;
+   }
+}
+
+// uam: !b of a boolean is materialized as NOT for every use and then turned into a predicate with SET ne r, 0. For a
+// boolean b, NOT(b) != 0 is b == 0 (and NOT(b) == 0 is b != 0), so the comparison reads b with the opposite condition
+// and the NOT goes away.
+class BoolNotFold : public Pass
+{
+private:
+   virtual bool visit(BasicBlock *);
+};
+
+bool
+BoolNotFold::visit(BasicBlock *bb)
+{
+   for (Instruction *i = bb->getEntry(); i; i = i->next) {
+      if (i->op != OP_SET || !i->asCmp() || isFloatType(i->sType) || typeSizeof(i->sType) != 4 || i->predSrc >= 0)
+         continue;
+      CmpInstruction *cmp = i->asCmp();
+      // the predicates made for a branch on a register are SET neu 0, r: for integers the unordered forms are the same
+      const CondCode cc = cmp->getCondition();
+      const bool ne = cc == CC_NE || cc == CC_NEU;
+      if (!ne && cc != CC_EQ && cc != CC_EQU)
+         continue;
+      if (i->src(0).mod || i->src(1).mod || (i->srcExists(2)))
+         continue;
+      ImmediateValue imm;
+      int s;
+      if (i->src(1).getImmediate(imm) && imm.reg.data.u32 == 0)
+         s = 0;
+      else if (i->src(0).getImmediate(imm) && imm.reg.data.u32 == 0)
+         s = 1;
+      else
+         continue;
+      Instruction *n = i->getSrc(s)->getUniqueInsn();
+      if (!n || n->op != OP_NOT || n->src(0).mod || n->predSrc >= 0 || typeSizeof(n->dType) != 4 ||
+          !isBoolValue(n->getSrc(0), 0))
+         continue;
+      i->setSrc(s, n->getSrc(0));
+      // when the result only predicates instructions, keep the condition and invert their predicate sense instead:
+      // the comparison then matches every other conversion of the same boolean and CSE keeps one
+      bool onlyPredicates = i->defExists(0) && i->getDef(0)->reg.file == FILE_PREDICATE && !i->defExists(1);
+      if (onlyPredicates)
+         for (Value::UseIterator u = i->getDef(0)->uses.begin(); u != i->getDef(0)->uses.end(); ++u) {
+            Instruction *user = (*u)->getInsn();
+            if (user->predSrc < 0 || user->getPredicate() != i->getDef(0) ||
+                (user->cc != CC_P && user->cc != CC_NOT_P) || (*u) != &user->src(user->predSrc))
+               onlyPredicates = false;
+         }
+      if (onlyPredicates) {
+         for (Value::UseIterator u = i->getDef(0)->uses.begin(); u != i->getDef(0)->uses.end(); ++u) {
+            Instruction *user = (*u)->getInsn();
+            user->cc = user->cc == CC_P ? CC_NOT_P : CC_P;
+         }
+      } else {
+         cmp->setCondition(ne ? CC_EQ : CC_NE);
+      }
+   }
+   return true;
+}
+
+// uam: a branch on a boolean converts it to a predicate in its own block, so one boolean tested by many ifs is compared
+// again for each. A comparison into a predicate identical to one in a dominating position (same operation, condition,
+// types and SSA sources) uses that predicate instead.
+class PredicateCSE : public Pass
+{
+private:
+   virtual bool visit(Function *);
+};
+
+static bool
+samePredicateSet(const Instruction *a, const Instruction *b)
+{
+   if (a->op != b->op || a->dType != b->dType || a->sType != b->sType || a->asCmp()->setCond != b->asCmp()->setCond ||
+       a->subOp != b->subOp || a->ftz != b->ftz)
+      return false;
+   for (int s = 0;; ++s) {
+      if (a->srcExists(s) != b->srcExists(s))
+         return false;
+      if (!a->srcExists(s))
+         return true;
+      if (a->src(s).mod != b->src(s).mod || a->src(s).isIndirect(0) || b->src(s).isIndirect(0))
+         return false;
+      const Value *x = a->getSrc(s), *y = b->getSrc(s);
+      if (x == y)
+         continue;
+      if (x->asImm() && y->asImm() && x->reg.data.u64 == y->reg.data.u64)
+         continue;
+      return false;
+   }
+}
+
+bool
+PredicateCSE::visit(Function *fn)
+{
+   std::vector<Instruction *> sets;
+   for (IteratorRef it = fn->cfg.iteratorDFS(true); !it->end(); it->next()) {
+      BasicBlock *bb = BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get()));
+      for (Instruction *i = bb->getEntry(); i; i = i->next)
+         if (i->op == OP_SET && i->asCmp() && i->predSrc < 0 && i->defExists(0) && !i->defExists(1) &&
+             i->getDef(0)->reg.file == FILE_PREDICATE && !i->fixed)
+            sets.push_back(i);
+   }
+   for (size_t b = 0; b < sets.size(); ++b) {
+      Instruction *j = sets[b];
+      if (!j)
+         continue;
+      for (size_t a = 0; a < sets.size(); ++a) {
+         Instruction *i = sets[a];
+         if (!i || i == j || !samePredicateSet(i, j))
+            continue;
+         bool before = false;
+         if (i->bb == j->bb) {
+            for (Instruction *k = i->next; k; k = k->next)
+               if (k == j) { before = true; break; }
+         } else {
+            before = j->bb->dominatedBy(i->bb);
+         }
+         if (!before)
+            continue;
+         j->def(0).replace(i->getDef(0), false);
+         delete_Instruction(prog, j);
+         sets[b] = NULL;
+         break;
+      }
+   }
+   return true;
+}
+
 // uam: flattening predicates the body of short conditionals but leaves every one a separate block, run one after the
 // other with no branch between them. Each block boundary stops the scheduler, and the scheduling data waits for every
 // dependency barrier on entry to a block. A block whose predecessors all fall into it from the blocks just merged
@@ -5015,6 +5163,8 @@ Program::optimizeSSA(int level)
    RUN_PASS(2, LateAlgebraicOpt, run);
    RUN_PASS(1, LoadPropagation, run);
    RUN_PASS(1, IndirectPropagation, run);
+   RUN_PASS(2, BoolNotFold, run);
+   RUN_PASS(2, PredicateCSE, run);
    RUN_PASS(2, MemoryOpt, run);
    RUN_PASS(2, LocalCSE, run);
    RUN_PASS(0, DeadCodeElim, buryAll);
