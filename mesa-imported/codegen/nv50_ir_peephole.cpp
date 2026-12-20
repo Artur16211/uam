@@ -4211,6 +4211,88 @@ isChainedCommutationLegal(Instruction *a, Instruction *b)
    return true;
 }
 
+// uam: an if whose condition is the same for every thread of a warp (computed only from immediates and constant
+// buffers) cannot make a warp diverge, so it needs no convergence point: its JOINAT (SSY) and JOIN (SYNC) are
+// dropped and it stays a plain branch. Uniformity is decided conservatively: phis, fetches, interpolation, system
+// values and loads from writable memory are not uniform.
+class UniformBranchJoins : public Pass
+{
+private:
+   virtual bool visit(BasicBlock *);
+   bool uniform(Value *, int depth);
+   std::map<Value *, bool> known;
+};
+
+bool
+UniformBranchJoins::uniform(Value *v, int depth)
+{
+   if (!v)
+      return true;
+   if (v->asImm())
+      return true;
+   if (Symbol *sym = v->asSym())
+      return sym->reg.file == FILE_MEMORY_CONST;
+   std::map<Value *, bool>::iterator it = known.find(v);
+   if (it != known.end())
+      return it->second;
+   if (depth > 64)
+      return false;
+   bool res = false;
+   Instruction *insn = v->getUniqueInsn();
+   if (insn && !insn->asTex() && !insn->asFlow() && !insn->fixed && insn->op != OP_PHI && insn->op != OP_UNION &&
+       insn->predSrc < 0) {
+      switch (insn->op) {
+      case OP_VFETCH:
+      case OP_PFETCH:
+      case OP_AFETCH:
+      case OP_LINTERP:
+      case OP_PINTERP:
+      case OP_RDSV:
+      case OP_SHFL:
+      case OP_VOTE:
+      case OP_QUADOP:
+      case OP_DFDX:
+      case OP_DFDY:
+      case OP_ATOM:
+      case OP_SULDB:
+      case OP_SULDP:
+      case OP_PIXLD:
+         break;
+      case OP_LOAD:
+         if (insn->src(0).getFile() != FILE_MEMORY_CONST)
+            break;
+         /* fallthrough */
+      default:
+         res = true;
+         for (int s = 0; res && insn->srcExists(s); ++s) {
+            if (!uniform(insn->getSrc(s), depth + 1))
+               res = false;
+            for (int k = 0; res && k < 2; ++k)
+               if (insn->src(s).isIndirect(k) && !uniform(insn->getIndirect(s, k), depth + 1))
+                  res = false;
+         }
+         break;
+      }
+   }
+   known[v] = res;
+   return res;
+}
+
+bool
+UniformBranchJoins::visit(BasicBlock *bb)
+{
+   FlowInstruction *bra = bb->getExit() ? bb->getExit()->asFlow() : NULL;
+   if (!bb->joinAt || !bra || bra->op != OP_BRA || !bra->getPredicate() || !uniform(bra->getPredicate(), 0))
+      return true;
+   BasicBlock *conv = bb->joinAt->asFlow()->target.bb;
+   if (!conv || !conv->getEntry() || conv->getEntry()->op != OP_JOIN)
+      return true;
+   delete_Instruction(prog, conv->getEntry());
+   delete_Instruction(prog, bb->joinAt);
+   bb->joinAt = NULL;
+   return true;
+}
+
 // uam: a list scheduler run after register allocation. Within each run of a basic block between instructions that
 // must stay in place (fixed, flow, join), instructions are reordered so that a result is used as late as the
 // dependencies allow: the instruction picked at each cycle is the ready one with the longest latency-weighted path
@@ -4443,6 +4525,7 @@ Program::optimizeSSA(int level)
    RUN_PASS(2, MemoryOpt, run);
    RUN_PASS(2, LocalCSE, run);
    RUN_PASS(0, DeadCodeElim, buryAll);
+   RUN_PASS(2, UniformBranchJoins, run);
 
    return true;
 }
