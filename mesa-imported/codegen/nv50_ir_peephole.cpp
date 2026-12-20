@@ -4797,6 +4797,46 @@ BoolNotFold::visit(BasicBlock *bb)
          cmp->setCondition(ne ? CC_EQ : CC_NE);
       }
    }
+
+   // A branch on a boolean made by a comparison tests the register again (SET ne b, 0 into a predicate) while the
+   // instructions predicated on the same condition use the comparison itself: compare the original sources directly
+   // (with the opposite condition for b == 0) so that PredicateCSE keeps a single predicate.
+   for (Instruction *i = bb->getEntry(); i; i = i->next) {
+      if (i->op != OP_SET || !i->asCmp() || isFloatType(i->sType) || typeSizeof(i->sType) != 4 || i->predSrc >= 0 ||
+          !i->defExists(0) || i->defExists(1) || i->getDef(0)->reg.file != FILE_PREDICATE || i->srcExists(2) ||
+          i->src(0).mod || i->src(1).mod)
+         continue;
+      const CondCode cc = i->asCmp()->getCondition();
+      const bool ne = cc == CC_NE || cc == CC_NEU;
+      if (!ne && cc != CC_EQ && cc != CC_EQU)
+         continue;
+      ImmediateValue imm;
+      int s;
+      if (i->src(1).getImmediate(imm) && imm.reg.data.u32 == 0)
+         s = 0;
+      else if (i->src(0).getImmediate(imm) && imm.reg.data.u32 == 0)
+         s = 1;
+      else
+         continue;
+      Instruction *b = i->getSrc(s)->getUniqueInsn();
+      if (!b || b->op != OP_SET || !b->asCmp() || b->predSrc >= 0 || b->srcExists(2) || !b->defExists(0) ||
+          b->defExists(1) || b->getDef(0)->reg.file != FILE_GPR || isFloatType(b->dType) ||
+          typeSizeof(b->dType) != 4 || b->src(0).isIndirect(1) || b->src(1).isIndirect(1))
+         continue;
+      CondCode bcc = b->asCmp()->getCondition();
+      if ((bcc & 7) == CC_FL || (bcc & 7) == CC_TR || bcc >= CC_NO)
+         continue;
+      if (!ne)
+         bcc = static_cast<CondCode>(isFloatType(b->sType) ? (bcc ^ 0xf) : (bcc ^ 7)); // NaN: !(a < b) is a >= b unordered
+      i->setSrc(0, b->src(0));
+      i->setSrc(1, b->src(1));
+      i->sType = b->sType;
+      i->ftz = b->ftz;
+      i->dnz = b->dnz;
+      i->subOp = b->subOp;
+      i->asCmp()->setCondition(bcc);
+   }
+
    return true;
 }
 
