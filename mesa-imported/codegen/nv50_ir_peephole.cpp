@@ -4600,6 +4600,24 @@ UniformBranchJoins::visit(BasicBlock *bb)
    return true;
 }
 
+// whether gm107 tracks the result with a dependency barrier (TargetGM107::isBarrierRequired: variable latency)
+static bool
+schedUsesBarrier(const Instruction *i)
+{
+   if (i->dType == TYPE_F64 || i->sType == TYPE_F64)
+      return true;
+   if (isTextureOp(i->op) || isSurfaceOp(i->op))
+      return true;
+   switch (i->op) {
+   case OP_LOAD: case OP_VFETCH: case OP_PFETCH: case OP_AFETCH: case OP_ATOM: case OP_RDSV:
+   case OP_COS: case OP_EX2: case OP_LG2: case OP_LINTERP: case OP_PINTERP: case OP_RCP: case OP_RSQ: case OP_SIN:
+   case OP_SQRT: case OP_BFIND: case OP_POPCNT:
+      return true;
+   default:
+      return false;
+   }
+}
+
 // uam: a list scheduler run after register allocation. Within each run of a basic block between instructions that
 // must stay in place (fixed, flow, join), instructions are reordered so that a result is used as late as the
 // dependencies allow: the instruction picked at each cycle is the ready one with the longest latency-weighted path
@@ -5107,16 +5125,25 @@ PostRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Ins
          p = MAX2(p, succ[i][k].second + prio[succ[i][k].first]);
       prio[i] = p;
    }
+   // at most a few results tracked by dependency barriers pending at once (see PreRaScheduler)
+   const int barLimit = 4;
+   std::vector<bool> usesBar(n, false);
+   for (int i = 0; i < n; ++i)
+      usesBar[i] = schedUsesBarrier(insns[i]) && insns[i]->defExists(0);
+   std::vector<int> pending;
    std::vector<int> ready(n, 0), order;
    std::vector<bool> done(n, false);
    int cycle = 0;
    for (int step = 0; step < n; ++step) {
       int best = -1;
+      bool bestOk = false;
       for (int i = 0; i < n; ++i) {
          if (done[i] || npred[i])
             continue;
-         if (best < 0) {
-            best = i;
+         const bool ok = !usesBar[i] || (int)pending.size() < barLimit;
+         if (best < 0 || ok != bestOk) {
+            if (best < 0 || ok)
+               best = i, bestOk = ok;
             continue;
          }
          const bool ri = ready[i] <= cycle, rb = ready[best] <= cycle;
@@ -5134,6 +5161,13 @@ PostRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Ins
       cycle = MAX2(cycle, ready[best]) + 1;
       done[best] = true;
       order.push_back(best);
+      for (size_t k = 0; k < pending.size();)
+         if (schedReadsResult(insns[pending[k]], insns[best]))
+            pending.erase(pending.begin() + k);
+         else
+            ++k;
+      if (usesBar[best])
+         pending.push_back(best);
       for (size_t k = 0; k < succ[best].size(); ++k) {
          const int j = succ[best][k].first;
          --npred[j];
@@ -5163,6 +5197,258 @@ PostRaScheduler::visit(BasicBlock *bb)
    for (Instruction *i = bb->getEntry(); i; i = next) {
       next = i->next;
       if (i->fixed || i->join || i->asFlow() || i->op == OP_PHI || i->op == OP_UNION) {
+         schedule(bb, run, i);
+         run.clear();
+         continue;
+      }
+      run.push_back(i);
+   }
+   schedule(bb, run, NULL);
+   return true;
+}
+
+// uam: the same list scheduling before register allocation, on SSA values: after allocation a register written again
+// orders every reader of its old value before the new write, and those false dependencies keep dependent ALU work
+// back to back. Here only true dependencies (a value read after its definition), memory order and instructions that
+// must stay in place limit the order.
+class PreRaScheduler : public Pass
+{
+private:
+   virtual bool visit(BasicBlock *);
+   void schedule(BasicBlock *, std::vector<Instruction *> &, Instruction *before);
+};
+
+static bool
+preRaSame(const Value *a, const Value *b)
+{
+   if (!a || !b)
+      return false;
+   if (a == b)
+      return true;
+   // values already bound to a register (fixed inputs and outputs)
+   if (a->reg.data.id >= 0 && b->reg.data.id >= 0 && !a->asImm() && !b->asImm() && !a->asSym() && !b->asSym())
+      return schedOverlap(a, b);
+   return false;
+}
+
+static bool
+preRaReads(const Instruction *a, const Instruction *b)
+{
+   for (int d = 0; a->defExists(d); ++d) {
+      const Value *v = a->getDef(d);
+      for (int s = 0; b->srcExists(s); ++s) {
+         if (preRaSame(v, b->getSrc(s)))
+            return true;
+         for (int k = 0; k < 2; ++k)
+            if (b->src(s).isIndirect(k) && preRaSame(v, b->getIndirect(s, k)))
+               return true;
+      }
+   }
+   return false;
+}
+
+static bool
+preRaWritesSame(const Instruction *a, const Instruction *b)
+{
+   for (int d = 0; a->defExists(d); ++d)
+      for (int c = 0; b->defExists(c); ++c)
+         if (preRaSame(a->getDef(d), b->getDef(c)))
+            return true;
+   return false;
+}
+
+static int
+preRaUnits(const Value *v)
+{
+   return v->reg.file == FILE_GPR && const_cast<Value *>(v)->asLValue() && v->reg.data.id < 0 ? (v->reg.size + 3) / 4 : 0;
+}
+
+void
+PreRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Instruction *before)
+{
+   const int n = insns.size();
+   if (n < 3 || n > 600)
+      return;
+   const Target *targ = prog->getTarget();
+   std::vector<std::vector<std::pair<int, int> > > succ(n);
+   std::vector<int> npred(n, 0);
+   for (int i = 0; i < n; ++i)
+      for (int j = i + 1; j < n; ++j) {
+         Instruction *a = insns[i], *b = insns[j];
+         const bool raw = preRaReads(a, b);
+         if (!raw && !preRaReads(b, a) && !preRaWritesSame(a, b) && !isMemoryOrdered(a, b))
+            continue;
+         succ[i].push_back(std::make_pair(j, raw ? schedResultLatency(targ, a) : 1));
+         ++npred[j];
+      }
+   std::vector<int> prio(n, 0);
+   for (int i = n - 1; i >= 0; --i) {
+      int p = 1;
+      for (size_t k = 0; k < succ[i].size(); ++k)
+         p = MAX2(p, succ[i][k].second + prio[succ[i][k].first]);
+      prio[i] = p;
+   }
+
+   // register pressure: the GPR values read in the run, how many reads in the run each has left, and whether it is
+   // live after the run (read elsewhere). The order may not need more registers at once than the original order.
+   std::map<const Value *, int> left;
+   std::set<const Value *> liveOut, defined;
+   std::set<const Instruction *> inRun(insns.begin(), insns.end());
+   for (int i = 0; i < n; ++i) {
+      for (int s = 0; insns[i]->srcExists(s); ++s)
+         if (preRaUnits(insns[i]->getSrc(s)))
+            ++left[insns[i]->getSrc(s)];
+      for (int d = 0; insns[i]->defExists(d); ++d) {
+         const Value *v = insns[i]->getDef(d);
+         if (!preRaUnits(v))
+            continue;
+         defined.insert(v);
+         for (std::unordered_set<ValueRef *>::const_iterator u = v->uses.begin(); u != v->uses.end(); ++u)
+            if (!inRun.count((*u)->getInsn()))
+               liveOut.insert(v);
+      }
+   }
+   for (std::map<const Value *, int>::iterator it = left.begin(); it != left.end(); ++it)
+      if (!defined.count(it->first)) {
+         // defined before the run: live after it if read anywhere outside the run
+         for (std::unordered_set<ValueRef *>::const_iterator u = it->first->uses.begin(); u != it->first->uses.end(); ++u)
+            if (!inRun.count((*u)->getInsn()))
+               liveOut.insert(it->first);
+      }
+   int live0 = 0;
+   for (std::map<const Value *, int>::iterator it = left.begin(); it != left.end(); ++it)
+      if (!defined.count(it->first))
+         live0 += preRaUnits(it->first);
+   // the change in live registers when i issues, given the reads left
+   std::map<const Value *, int> rem;
+   struct Delta {
+      static int of(const Instruction *i, std::map<const Value *, int> &rem, const std::set<const Value *> &liveOut)
+      {
+         int d = 0;
+         for (int c = 0; i->defExists(c); ++c)
+            d += preRaUnits(i->getDef(c));
+         for (int s = 0; i->srcExists(s); ++s) {
+            const Value *v = i->getSrc(s);
+            if (!preRaUnits(v) || liveOut.count(v))
+               continue;
+            bool first = true;
+            for (int t = 0; t < s; ++t)
+               if (i->getSrc(t) == v)
+                  first = false;
+            int k = 0;
+            for (int t = 0; i->srcExists(t); ++t)
+               if (i->getSrc(t) == v)
+                  ++k;
+            if (first && rem[v] == k)
+               d -= preRaUnits(v);
+         }
+         return d;
+      }
+      static void issue(const Instruction *i, std::map<const Value *, int> &rem)
+      {
+         for (int s = 0; i->srcExists(s); ++s)
+            if (preRaUnits(i->getSrc(s)))
+               --rem[i->getSrc(s)];
+      }
+   };
+   rem = left;
+   int live = live0, limit = live0;
+   for (int i = 0; i < n; ++i) {
+      live += Delta::of(insns[i], rem, liveOut);
+      Delta::issue(insns[i], rem);
+      limit = MAX2(limit, live);
+   }
+   rem = left;
+   live = live0;
+
+   // the hardware tracks variable-latency results with 6 dependency barriers: more such results pending at once share
+   // barriers, and a wait on a shared barrier waits for all of them. Keep the pending ones (issued, result not read
+   // yet) under a limit.
+   const int barLimit = 4;
+   std::vector<bool> usesBar(n, false);
+   for (int i = 0; i < n; ++i)
+      if (schedUsesBarrier(insns[i]))
+         for (int d = 0; insns[i]->defExists(d); ++d)
+            if (insns[i]->def(d).getFile() == FILE_GPR || insns[i]->def(d).getFile() == FILE_PREDICATE)
+               usesBar[i] = true;
+   std::vector<int> pending;
+
+   std::vector<int> ready(n, 0), order;
+   std::vector<bool> done(n, false);
+   int cycle = 0;
+   for (int step = 0; step < n; ++step) {
+      int best = -1, bestDelta = 0;
+      bool bestFits = false;
+      for (int i = 0; i < n; ++i) {
+         if (done[i] || npred[i])
+            continue;
+         const int d = Delta::of(insns[i], rem, liveOut);
+         const bool fits = live + d <= limit && (!usesBar[i] || (int)pending.size() < barLimit);
+         if (best < 0) {
+            best = i, bestDelta = d, bestFits = fits;
+            continue;
+         }
+         bool take;
+         if (fits != bestFits) {
+            take = fits;
+         } else if (!fits) {
+            take = d < bestDelta || (d == bestDelta && prio[i] > prio[best]);
+         } else {
+            const bool ri = ready[i] <= cycle, rb = ready[best] <= cycle;
+            if (ri != rb)
+               take = ri;
+            else if (ri)
+               take = prio[i] > prio[best];
+            else
+               take = ready[i] < ready[best] || (ready[i] == ready[best] && prio[i] > prio[best]);
+         }
+         if (take)
+            best = i, bestDelta = d, bestFits = fits;
+      }
+      assert(best >= 0);
+      live += bestDelta;
+      Delta::issue(insns[best], rem);
+      cycle = MAX2(cycle, ready[best]) + 1;
+      done[best] = true;
+      order.push_back(best);
+      for (size_t k = 0; k < pending.size();)
+         if (preRaReads(insns[pending[k]], insns[best]))
+            pending.erase(pending.begin() + k);
+         else
+            ++k;
+      if (usesBar[best])
+         pending.push_back(best);
+      for (size_t k = 0; k < succ[best].size(); ++k) {
+         const int j = succ[best][k].first;
+         --npred[j];
+         ready[j] = MAX2(ready[j], cycle - 1 + succ[best][k].second);
+      }
+   }
+   bool same = true;
+   for (int i = 0; i < n; ++i)
+      same = same && order[i] == i;
+   if (same)
+      return;
+   for (int i = 0; i < n; ++i)
+      bb->remove(insns[i]);
+   for (int i = 0; i < n; ++i) {
+      if (before)
+         bb->insertBefore(before, insns[order[i]]);
+      else
+         bb->insertTail(insns[order[i]]);
+   }
+}
+
+bool
+PreRaScheduler::visit(BasicBlock *bb)
+{
+   std::vector<Instruction *> run;
+   Instruction *next;
+   for (Instruction *i = bb->getEntry(); i; i = next) {
+      next = i->next;
+      if (i->fixed || i->join || i->asFlow() || i->op == OP_PHI || i->op == OP_UNION || i->op == OP_DISCARD ||
+          i->op == OP_EXPORT || i->op == OP_NOP || i->op == OP_CONSTRAINT || i->op == OP_SPLIT || i->op == OP_MERGE ||
+          i->predSrc >= 0) {
          schedule(bb, run, i);
          run.clear();
          continue;
@@ -5234,6 +5520,8 @@ Program::optimizeSSA(int level)
    RUN_PASS(2, LocalCSE, run);
    RUN_PASS(0, DeadCodeElim, buryAll);
    RUN_PASS(2, UniformBranchJoins, run);
+   if (driver->preRaSched)
+      RUN_PASS(2, PreRaScheduler, run);
 
    return true;
 }

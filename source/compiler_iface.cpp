@@ -343,6 +343,14 @@ bool DekoCompiler::CompileGlsl(const char* glsl)
 	return ok;
 }
 
+// warps of a program that fit in the register file of an SM, at most 64
+static unsigned ResidentWarps(int gprs)
+{
+	const unsigned perWarp = ((unsigned)(gprs < 4 ? 4 : gprs) * 32 + 255) &~ 255;
+	const unsigned warps = 65536 / perWarp;
+	return warps < 64 ? warps : 64;
+}
+
 bool DekoCompiler::CompileGlslUnguarded(const char* glsl)
 {
 	m_glsl = glsl_program_create(glsl, m_stage);
@@ -352,7 +360,23 @@ bool DekoCompiler::CompileGlslUnguarded(const char* glsl)
 	m_info.bin.source = m_tgsi;
 	m_info.bin.smemSize = glsl_program_compute_get_shared_size(m_glsl); // Total size of glsl shared variables. (translation process doesn't actually need this, but for the sake of consistency with nouveau, we keep this value here too)
 	m_info.driverPriv = m_glsl;
+	// Scheduling before register allocation hides more latency but can need more registers. Above 32 registers a
+	// thread, more registers mean fewer warps resident on the SM: then the program is built again without it, and
+	// the build that keeps more warps resident is used.
+	const nv50_ir_prog_info base = m_info;
+	m_info.preRaSched = true;
 	int ret = nv50_ir_generate_code(&m_info);
+	if (ret >= 0 && m_info.bin.maxGPR + 1 > 32)
+	{
+		const nv50_ir_prog_info scheduled = m_info;
+		m_info = base;
+		m_info.preRaSched = false;
+		int ret2 = nv50_ir_generate_code(&m_info);
+		if (ret2 >= 0 && ResidentWarps(scheduled.bin.maxGPR + 1) >= ResidentWarps(m_info.bin.maxGPR + 1))
+			m_info = scheduled;
+		else if (ret2 < 0)
+			m_info = scheduled;
+	}
 	if (ret < 0)
 	{
 		uam_logf("Error compiling program: %d\n", ret);
