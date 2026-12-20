@@ -22,6 +22,7 @@
 
 #include "codegen/nv50_ir.h"
 #include <map>
+#include <vector>
 #include "codegen/nv50_ir_target.h"
 #include "codegen/nv50_ir_build_util.h"
 
@@ -4210,6 +4211,181 @@ isChainedCommutationLegal(Instruction *a, Instruction *b)
    return true;
 }
 
+// uam: a list scheduler run after register allocation. Within each run of a basic block between instructions that
+// must stay in place (fixed, flow, join), instructions are reordered so that a result is used as late as the
+// dependencies allow: the instruction picked at each cycle is the ready one with the longest latency-weighted path
+// to the end of the run, so long-latency fetches start early and independent work fills their latency. Register
+// dependencies (isCommutationLegal) and memory order (isMemoryOrdered) are kept.
+class PostRaScheduler : public Pass
+{
+private:
+   virtual bool visit(BasicBlock *);
+   void schedule(BasicBlock *, std::vector<Instruction *> &, Instruction *before);
+};
+
+static int
+schedValueUnits(const Value *v)
+{
+   return v->reg.file == FILE_GPR ? (v->reg.size + 3) / 4 : 1;
+}
+
+static bool
+schedOverlap(const Value *a, const Value *b)
+{
+   if (!a || !b || a->reg.file != b->reg.file || a->reg.data.id < 0 || b->reg.data.id < 0)
+      return false;
+   if (a->reg.file != FILE_GPR && a->reg.file != FILE_PREDICATE && a->reg.file != FILE_FLAGS &&
+       a->reg.file != FILE_ADDRESS)
+      return false;
+   int a0 = a->reg.data.id, a1 = a0 + schedValueUnits(a);
+   int b0 = b->reg.data.id, b1 = b0 + schedValueUnits(b);
+   return a0 < b1 && b0 < a1;
+}
+
+// whether b reads something a writes
+static bool
+schedReadsResult(const Instruction *a, const Instruction *b)
+{
+   for (int d = 0; a->defExists(d); ++d)
+      for (int s = 0; b->srcExists(s); ++s) {
+         if (schedOverlap(a->getDef(d), b->getSrc(s)))
+            return true;
+         // indirect addresses
+         for (int k = 0; k < 2; ++k)
+            if (b->src(s).isIndirect(k) && schedOverlap(a->getDef(d), b->getIndirect(s, k)))
+               return true;
+      }
+   if (b->predSrc >= 0)
+      for (int d = 0; a->defExists(d); ++d)
+         if (schedOverlap(a->getDef(d), b->getPredicate()))
+            return true;
+   return false;
+}
+
+// cycles from a's issue until its result can be read, for ordering decisions (the hardware waits are set later)
+static int
+schedResultLatency(const Target *targ, const Instruction *a)
+{
+   if (a->asTex())
+      return 150;
+   switch (a->op) {
+   case OP_LOAD:
+      if (a->src(0).getFile() == FILE_MEMORY_CONST)
+         return 20;
+      if (a->src(0).getFile() == FILE_MEMORY_SHARED)
+         return 30;
+      return 100;
+   case OP_VFETCH:
+   case OP_PFETCH:
+   case OP_AFETCH:
+   case OP_LINTERP:
+   case OP_PINTERP:
+   case OP_RCP:
+   case OP_RSQ:
+   case OP_EX2:
+   case OP_LG2:
+   case OP_SIN:
+   case OP_COS:
+   case OP_SQRT:
+      return 20;
+   default:
+      return targ->getLatency(a);
+   }
+}
+
+void
+PostRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Instruction *before)
+{
+   const int n = insns.size();
+   if (n < 3)
+      return;
+   const Target *targ = prog->getTarget();
+   // edges: lat[i][j] >= 0 when j must follow i (result latency for a read, 1 otherwise)
+   std::vector<std::vector<std::pair<int, int> > > succ(n);
+   std::vector<int> npred(n, 0);
+   for (int i = 0; i < n; ++i)
+      for (int j = i + 1; j < n; ++j) {
+         Instruction *a = insns[i], *b = insns[j];
+         // isCommutationLegal does not see the registers of indirect addresses: schedReadsResult does, both ways
+         const bool raw = schedReadsResult(a, b);
+         if (!raw && !schedReadsResult(b, a) && a->isCommutationLegal(b) && !isMemoryOrdered(a, b))
+            continue;
+         succ[i].push_back(std::make_pair(j, raw ? schedResultLatency(targ, a) : 1));
+         ++npred[j];
+      }
+   std::vector<int> prio(n, 0);
+   for (int i = n - 1; i >= 0; --i) {
+      int p = 1;
+      for (size_t k = 0; k < succ[i].size(); ++k)
+         p = MAX2(p, succ[i][k].second + prio[succ[i][k].first]);
+      prio[i] = p;
+   }
+   std::vector<int> ready(n, 0), order;
+   std::vector<bool> done(n, false);
+   int cycle = 0;
+   for (int step = 0; step < n; ++step) {
+      int best = -1;
+      for (int i = 0; i < n; ++i) {
+         if (done[i] || npred[i])
+            continue;
+         if (best < 0) {
+            best = i;
+            continue;
+         }
+         const bool ri = ready[i] <= cycle, rb = ready[best] <= cycle;
+         if (ri != rb) {
+            if (ri)
+               best = i;
+         } else if (ri) {
+            if (prio[i] > prio[best])
+               best = i;
+         } else if (ready[i] < ready[best] || (ready[i] == ready[best] && prio[i] > prio[best])) {
+            best = i;
+         }
+      }
+      assert(best >= 0);
+      cycle = MAX2(cycle, ready[best]) + 1;
+      done[best] = true;
+      order.push_back(best);
+      for (size_t k = 0; k < succ[best].size(); ++k) {
+         const int j = succ[best][k].first;
+         --npred[j];
+         ready[j] = MAX2(ready[j], cycle - 1 + succ[best][k].second);
+      }
+   }
+   bool same = true;
+   for (int i = 0; i < n; ++i)
+      same = same && order[i] == i;
+   if (same)
+      return;
+   for (int i = 0; i < n; ++i)
+      bb->remove(insns[i]);
+   for (int i = 0; i < n; ++i) {
+      if (before)
+         bb->insertBefore(before, insns[order[i]]);
+      else
+         bb->insertTail(insns[order[i]]);
+   }
+}
+
+bool
+PostRaScheduler::visit(BasicBlock *bb)
+{
+   std::vector<Instruction *> run;
+   Instruction *next;
+   for (Instruction *i = bb->getEntry(); i; i = next) {
+      next = i->next;
+      if (i->fixed || i->join || i->asFlow() || i->op == OP_PHI || i->op == OP_UNION) {
+         schedule(bb, run, i);
+         run.clear();
+         continue;
+      }
+      run.push_back(i);
+   }
+   schedule(bb, run, NULL);
+   return true;
+}
+
 bool
 PostRADualIssue::visit(BasicBlock *bb)
 {
@@ -4277,6 +4453,7 @@ Program::optimizePostRA(int level)
    RUN_PASS(2, FlatteningPass, run);
    RUN_PASS(2, PostRaLoadPropagation, run);
    RUN_PASS(2, PostRaCopyElim, run);
+   RUN_PASS(2, PostRaScheduler, run);
    RUN_PASS(2, PostRADualIssue, run);
 
    return true;
