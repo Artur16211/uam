@@ -4618,6 +4618,26 @@ schedUsesBarrier(const Instruction *i)
    }
 }
 
+// whether the barrier-tracked result takes long (memory): short ones (interpolation, SFU) release their barrier soon
+static bool
+schedLongBarrier(const Instruction *i)
+{
+   return isTextureOp(i->op) || isSurfaceOp(i->op) || i->op == OP_ATOM ||
+      ((i->op == OP_LOAD || i->op == OP_VFETCH) && !(i->srcExists(0) && i->src(0).getFile() == FILE_MEMORY_CONST));
+}
+
+// whether one more barrier-tracked result may be pending: at most 4 long ones and 6 in all
+static bool
+schedBarrierRoom(const std::vector<int> &pending, const std::vector<Instruction *> &insns, int i)
+{
+   int longs = 0;
+   for (size_t k = 0; k < pending.size(); ++k)
+      longs += schedLongBarrier(insns[pending[k]]);
+   if (schedLongBarrier(insns[i]) && longs >= 4)
+      return false;
+   return pending.size() < 6;
+}
+
 // uam: a list scheduler run after register allocation. Within each run of a basic block between instructions that
 // must stay in place (fixed, flow, join), instructions are reordered so that a result is used as late as the
 // dependencies allow: the instruction picked at each cycle is the ready one with the longest latency-weighted path
@@ -5126,7 +5146,6 @@ PostRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Ins
       prio[i] = p;
    }
    // at most a few results tracked by dependency barriers pending at once (see PreRaScheduler)
-   const int barLimit = 4;
    std::vector<bool> usesBar(n, false);
    for (int i = 0; i < n; ++i)
       usesBar[i] = schedUsesBarrier(insns[i]) && insns[i]->defExists(0);
@@ -5140,7 +5159,7 @@ PostRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Ins
       for (int i = 0; i < n; ++i) {
          if (done[i] || npred[i])
             continue;
-         const bool ok = !usesBar[i] || (int)pending.size() < barLimit;
+         const bool ok = !usesBar[i] || schedBarrierRoom(pending, insns, i);
          if (best < 0 || ok != bestOk) {
             if (best < 0 || ok)
                best = i, bestOk = ok;
@@ -5364,7 +5383,6 @@ PreRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Inst
    // the hardware tracks variable-latency results with 6 dependency barriers: more such results pending at once share
    // barriers, and a wait on a shared barrier waits for all of them. Keep the pending ones (issued, result not read
    // yet) under a limit.
-   const int barLimit = 4;
    std::vector<bool> usesBar(n, false);
    for (int i = 0; i < n; ++i)
       if (schedUsesBarrier(insns[i]))
@@ -5383,7 +5401,7 @@ PreRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Inst
          if (done[i] || npred[i])
             continue;
          const int d = Delta::of(insns[i], rem, liveOut);
-         const bool fits = live + d <= limit && (!usesBar[i] || (int)pending.size() < barLimit);
+         const bool fits = live + d <= limit && (!usesBar[i] || schedBarrierRoom(pending, insns, i));
          if (best < 0) {
             best = i, bestDelta = d, bestFits = fits;
             continue;
