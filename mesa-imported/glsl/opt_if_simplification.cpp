@@ -30,6 +30,7 @@
  */
 
 #include "ir.h"
+#include <math.h>
 
 namespace {
 
@@ -68,6 +69,88 @@ do_if_simplification(exec_list *instructions)
 }
 
 
+// the single unconditional assignment of a branch, or NULL
+static ir_assignment *
+single_assignment(exec_list *list)
+{
+   if (list->is_empty() || !list->get_head_raw()->next || list->get_head_raw()->next->next)
+      return NULL;
+   ir_assignment *a = ((ir_instruction *)list->get_head_raw())->as_assignment();
+   if (!a || a->condition)
+      return NULL;
+   return a;
+}
+
+// 1 for the "true" constant of a bool conversion to this type, 0 for "false", -1 for int -1 (true of -b2i), -2 else
+static int
+bool_constant_kind(ir_constant *c)
+{
+   if (!c || (!c->type->is_scalar() && !c->type->is_vector()))
+      return -2;
+   int kind = -2;
+   for (unsigned i = 0; i < c->type->components(); i++) {
+      int k;
+      switch (c->type->base_type) {
+      case GLSL_TYPE_FLOAT:
+         k = c->value.f[i] == 1.0f ? 1 : (c->value.f[i] == 0.0f && !signbit(c->value.f[i])) ? 0 : -2;
+         break;
+      case GLSL_TYPE_INT:
+         k = c->value.i[i] == 1 ? 1 : c->value.i[i] == 0 ? 0 : c->value.i[i] == -1 ? -1 : -2;
+         break;
+      case GLSL_TYPE_UINT:
+         k = c->value.u[i] == 1 ? 1 : c->value.u[i] == 0 ? 0 : -2;
+         break;
+      default:
+         return -2;
+      }
+      if (i && k != kind)
+         return -2;
+      kind = k;
+   }
+   return kind;
+}
+
+static bool
+try_bool_select(ir_if *ir)
+{
+   ir_assignment *t = single_assignment(&ir->then_instructions);
+   ir_assignment *e = single_assignment(&ir->else_instructions);
+   if (!t || !e || t->write_mask != e->write_mask || !ir->condition->type->is_scalar() ||
+       !t->lhs->equals(e->lhs))
+      return false;
+   ir_constant *ct = t->rhs->as_constant(), *ce = e->rhs->as_constant();
+   if (!ct || !ce || ct->type != ce->type)
+      return false;
+   const int kt = bool_constant_kind(ct), ke = bool_constant_kind(ce);
+   bool invert;
+   if (kt == 0 && ke != 0 && ke != -2)
+      invert = true;
+   else if (ke == 0 && kt != 0 && kt != -2)
+      invert = false;
+   else
+      return false;
+   const int kind = invert ? ke : kt;
+   void *mem = ralloc_parent(ir);
+   const glsl_type *type = ct->type;
+   ir_rvalue *cond = ir->condition;
+   if (invert)
+      cond = new(mem) ir_expression(ir_unop_logic_not, cond);
+   ir_rvalue *v;
+   if (type->base_type == GLSL_TYPE_FLOAT)
+      v = new(mem) ir_expression(ir_unop_b2f, glsl_type::float_type, cond);
+   else
+      v = new(mem) ir_expression(ir_unop_b2i, glsl_type::int_type, cond);
+   if (kind == -1)
+      v = new(mem) ir_expression(ir_unop_neg, glsl_type::int_type, v);
+   if (type->base_type == GLSL_TYPE_UINT)
+      v = new(mem) ir_expression(ir_unop_i2u, glsl_type::uint_type, v);
+   if (type->is_vector())
+      v = new(mem) ir_swizzle(v, 0, 0, 0, 0, type->vector_elements);
+   ir->insert_before(new(mem) ir_assignment(t->lhs, v, NULL, t->write_mask));
+   ir->remove();
+   return true;
+}
+
 ir_visitor_status
 ir_if_simplification_visitor::visit_leave(ir_if *ir)
 {
@@ -96,6 +179,19 @@ ir_if_simplification_visitor::visit_leave(ir_if *ir)
          ir->insert_before(&ir->else_instructions);
       }
       ir->remove();
+      this->made_progress = true;
+      return visit_continue;
+   }
+
+   /* uam: turn
+    *
+    *     if (cond) x = A; else x = B;
+    *
+    * with A and B the constants true and false of a conversion from bool (1.0 and 0.0, 1 and 0, or -1 and 0 for
+    * an int), or false and true, into x = b2f(cond), b2i(cond) or -b2i(cond) of cond or !cond: one set instruction
+    * instead of a branch or two predicated moves. Conditional expressions (c ? 1.0 : 0.0) come here as such ifs.
+    */
+   if (try_bool_select(ir)) {
       this->made_progress = true;
       return visit_continue;
    }
