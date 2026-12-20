@@ -23,6 +23,7 @@
 #include "codegen/nv50_ir.h"
 #include <map>
 #include <vector>
+#include <set>
 #include "codegen/nv50_ir_target.h"
 #include "codegen/nv50_ir_build_util.h"
 
@@ -4681,6 +4682,134 @@ schedResultLatency(const Target *targ, const Instruction *a)
    }
 }
 
+// uam: after flattening, every if on the same boolean converts it to a predicate again: ISETP p0, r5, 0 repeated
+// once per branch, each a full predicate latency. An instruction without side effects that repeats an earlier one
+// (same operation, sources and destination registers), with none of those written in between, is dropped. Flattened
+// conditionals stay separate blocks, so this runs over chains of blocks in emission order: a block continues the chain
+// when all its predecessors are in it and nothing but a fall-through branch was crossed.
+class PostRaRedundantElim : public Pass
+{
+private:
+   virtual bool visit(Function *);
+};
+
+static bool
+redundantCandidate(const Instruction *i)
+{
+   if (!i->defExists(0) || i->defExists(1) || i->predSrc >= 0 || i->flagsDef >= 0 || i->flagsSrc >= 0 ||
+       i->fixed || i->join || i->asFlow() || i->asTex() || i->exit)
+      return false;
+   switch (i->op) {
+   case OP_SET: case OP_SET_AND: case OP_SET_OR: case OP_SET_XOR: case OP_SLCT: case OP_SELP:
+   case OP_ADD: case OP_SUB: case OP_MUL: case OP_MAD: case OP_FMA: case OP_SHLADD:
+   case OP_SHL: case OP_SHR: case OP_AND: case OP_OR: case OP_XOR: case OP_NOT: case OP_NEG: case OP_ABS:
+   case OP_MIN: case OP_MAX: case OP_CVT: case OP_SAT: case OP_FLOOR: case OP_CEIL: case OP_TRUNC:
+   case OP_EXTBF: case OP_INSBF: case OP_POPCNT: case OP_BFIND: case OP_PERMT:
+      break;
+   case OP_LOAD:
+      if (i->src(0).getFile() != FILE_MEMORY_CONST)
+         return false;
+      break;
+   default:
+      return false;
+   }
+   for (int d = 0; i->defExists(d); ++d)
+      for (int s = 0; i->srcExists(s); ++s)
+         if (schedOverlap(i->getDef(d), i->getSrc(s)))
+            return false;
+   return true;
+}
+
+static bool
+redundantSame(const Instruction *a, const Instruction *b)
+{
+   if (!a->isActionEqual(b) || a->postFactor != b->postFactor || a->precise != b->precise)
+      return false;
+   if (!a->getDef(0)->equals(b->getDef(0), false))
+      return false;
+   for (int s = 0;; ++s) {
+      if (a->srcExists(s) != b->srcExists(s))
+         return false;
+      if (!a->srcExists(s))
+         break;
+      if (a->src(s).mod != b->src(s).mod || !a->getSrc(s)->equals(b->getSrc(s), false))
+         return false;
+      for (int k = 0; k < 2; ++k) {
+         const bool ia = a->src(s).isIndirect(k), ib = b->src(s).isIndirect(k);
+         if (ia != ib || (ia && !a->getIndirect(s, k)->equals(b->getIndirect(s, k), false)))
+            return false;
+      }
+   }
+   return true;
+}
+
+bool
+PostRaRedundantElim::visit(Function *fn)
+{
+   std::vector<BasicBlock *> order;
+   for (IteratorRef it = fn->cfg.iteratorCFG(); !it->end(); it->next())
+      order.push_back(BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get())));
+   std::vector<Instruction *> live;
+   std::set<BasicBlock *> chain;
+   for (size_t b = 0; b < order.size(); ++b) {
+      BasicBlock *bb = order[b];
+      for (Graph::EdgeIterator ei = bb->cfg.incident(); !ei.end(); ei.next())
+         if (!chain.count(BasicBlock::get(ei.getNode()))) {
+            live.clear();
+            chain.clear();
+            break;
+         }
+      chain.insert(bb);
+      BasicBlock *following = b + 1 < order.size() ? order[b + 1] : NULL;
+      Instruction *next;
+      for (Instruction *i = bb->getEntry(); i; i = next) {
+         next = i->next;
+         if (redundantCandidate(i)) {
+            bool gone = false;
+            for (size_t k = 0; k < live.size(); ++k)
+               if (redundantSame(live[k], i)) {
+                  delete_Instruction(prog, i);
+                  gone = true;
+                  break;
+               }
+            if (gone)
+               continue;
+         }
+         if (i->asFlow() && i->op == OP_BRA && i->predSrc < 0 && !i->join && following &&
+             i->asFlow()->target.bb == following)
+            continue; // a fall-through the emitter drops
+         if (i->asFlow() || i->fixed || i->op == OP_CALL) {
+            live.clear();
+            chain.clear();
+            chain.insert(bb);
+            continue;
+         }
+         // anything i writes ends the candidates that read or produce it
+         for (size_t k = 0; k < live.size();) {
+            bool hit = false;
+            for (int d = 0; i->defExists(d) && !hit; ++d) {
+               hit = schedOverlap(i->getDef(d), live[k]->getDef(0));
+               for (int s = 0; live[k]->srcExists(s) && !hit; ++s) {
+                  hit = schedOverlap(i->getDef(d), live[k]->getSrc(s));
+                  for (int x = 0; x < 2 && !hit; ++x)
+                     if (live[k]->src(s).isIndirect(x))
+                        hit = schedOverlap(i->getDef(d), live[k]->getIndirect(s, x));
+               }
+            }
+            if (hit) {
+               live[k] = live.back();
+               live.pop_back();
+            } else {
+               ++k;
+            }
+         }
+         if (redundantCandidate(i))
+            live.push_back(i);
+      }
+   }
+   return true;
+}
+
 void
 PostRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Instruction *before)
 {
@@ -4843,6 +4972,7 @@ Program::optimizePostRA(int level)
    RUN_PASS(2, FlatteningPass, run);
    RUN_PASS(2, PostRaLoadPropagation, run);
    RUN_PASS(2, PostRaCopyElim, run);
+   RUN_PASS(2, PostRaRedundantElim, run);
    RUN_PASS(2, PostRaScheduler, run);
    RUN_PASS(2, PostRADualIssue, run);
 
