@@ -4779,9 +4779,10 @@ PostRaRedundantElim::visit(Function *fn)
              i->asFlow()->target.bb == following)
             continue; // a fall-through the emitter drops
          if (i->asFlow() || i->fixed || i->op == OP_CALL) {
+            // a branch may skip the blocks that follow, so none of them can be relied on at its target: this block
+            // leaves the chain too, and its successors start a new one
             live.clear();
             chain.clear();
-            chain.insert(bb);
             continue;
          }
          // anything i writes ends the candidates that read or produce it
