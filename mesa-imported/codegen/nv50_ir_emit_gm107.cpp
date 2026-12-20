@@ -24,6 +24,12 @@
 
 #include "codegen/nv50_ir_target_gm107.h"
 
+#include <cstdlib>
+#include <map>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
+
 //#define GM107_DEBUG_SCHED_DATA
 
 namespace nv50_ir {
@@ -3861,6 +3867,46 @@ private:
    // the barriers the previous instruction set, while they may not be active yet (it issued 1 cycle before)
    int pendingBars = 0;
 
+   // Dependency barriers still pending across blocks. Register index: GPR 0..254, predicate 256 + id, flags 264.
+   // For each barrier: regs that must not be read before waiting (results of a barrier-tracked instruction) and
+   // regs that must not be written before waiting (its results, or the sources it is still reading).
+   struct BarMasks
+   {
+      static const int WORDS = 9;
+      uint32_t rd[6][WORDS];
+      uint32_t wr[6][WORDS];
+      uint8_t live;
+
+      void clear() { memset(this, 0, sizeof(*this)); }
+      void drop(int b)
+      {
+         live &= ~(1 << b);
+         memset(rd[b], 0, sizeof(rd[b]));
+         memset(wr[b], 0, sizeof(wr[b]));
+      }
+      void merge(const BarMasks &that)
+      {
+         live |= that.live;
+         for (int b = 0; b < 6; ++b)
+            for (int w = 0; w < WORDS; ++w) {
+               rd[b][w] |= that.rd[b][w];
+               wr[b][w] |= that.wr[b][w];
+            }
+      }
+      bool operator==(const BarMasks &that) const { return !memcmp(this, &that, sizeof(*this)); }
+   };
+   std::vector<BarMasks> barIn;
+   std::vector<BarMasks> barOut;
+   // functions whose flow targets could not all be resolved wait on every barrier at each block entry, as before
+   bool barLocalOnly = false;
+   // RET instructions that leave the function (no PRET region around them)
+   std::unordered_set<const Instruction *> exitRets;
+
+   static void addRegBits(const Value *v, uint32_t *m);
+   static void insnRegBits(const Instruction *insn, uint32_t *reads, uint32_t *writes);
+   bool computeBarrierFlow(Function *);
+   int verifyBarriers(Function *);
+
    const TargetGM107 *targ;
    bool visit(Function *);
    bool visit(BasicBlock *);
@@ -3901,7 +3947,7 @@ private:
       Instruction *defi;
    };
 
-   bool insertBarriers(BasicBlock *);
+   bool insertBarriers(BasicBlock *, const BarMasks &in, bool waitAllAtEntry, BarMasks &out);
 
    bool doesInsnWriteTo(const Instruction *insn, const Value *val) const;
    Instruction *findFirstUse(const Instruction *) const;
@@ -4341,19 +4387,58 @@ SchedDataCalculatorGM107::findFirstDef(const Instruction *bari) const
 // The main idea is to avoid WaR and RaW hazards by emitting read/write
 // dependency barriers using the control codes.
 bool
-SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb)
+SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb, const BarMasks &in, bool waitAllAtEntry, BarMasks &out)
 {
    std::list<LiveBarUse> live_uses;
    std::list<LiveBarDef> live_defs;
    Instruction *insn, *next;
    BitSet bars(6, 1);
    int bar_id;
+   // barriers still pending from the blocks that lead here: wait on one only before an instruction that reads a
+   // register it protects (or writes one it still reads / writes)
+   BarMasks cur = in;
+
+   for (int b = 0; b < 6; ++b)
+      if (cur.live & (1 << b))
+         bars.set(b);
+
+   if (waitAllAtEntry && bb->getEntry()) {
+      for (int b = 0; b < 6; b++)
+         emitWtDepBar(bb->getEntry(), b);
+   }
 
    for (insn = bb->getEntry(); insn != NULL; insn = next) {
       Instruction *usei = NULL, *defi = NULL;
       bool need_wr_bar, need_rd_bar;
 
       next = insn->next;
+
+      if (cur.live) {
+         uint32_t reads[BarMasks::WORDS] = {}, writes[BarMasks::WORDS] = {};
+         insnRegBits(insn, reads, writes);
+         // leaving the function, or entering another one: nothing may stay pending
+         const bool all = insn->op == OP_EXIT || insn->op == OP_CALL ||
+                          (insn->op == OP_RET && exitRets.count(insn));
+         for (int b = 0; b < 6; ++b) {
+            if (!(cur.live & (1 << b)))
+               continue;
+            bool need = all;
+            for (int w = 0; w < BarMasks::WORDS && !need; ++w)
+               need = (reads[w] & cur.rd[b][w]) || (writes[w] & cur.wr[b][w]);
+            if (need)
+               emitWtDepBar(insn, b);
+         }
+      }
+      {
+         // a wait completes everything counted on that barrier, pending from earlier blocks or not
+         const int wt = getWtDepBar(insn);
+         for (int b = 0; b < 6; ++b) {
+            if ((wt & (1 << b)) && (cur.live & (1 << b))) {
+               cur.drop(b);
+               bars.clr(b);
+            }
+         }
+      }
 
       // Expire old barrier uses.
       for (std::list<LiveBarUse>::iterator it = live_uses.begin();
@@ -4423,6 +4508,9 @@ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb)
 
    // Remove unnecessary barrier waits.
    BitSet alive_bars(6, 1);
+   for (int b = 0; b < 6; ++b)
+      if (waitAllAtEntry || (in.live & (1 << b)))
+         alive_bars.set(b);
    for (insn = bb->getEntry(); insn != NULL; insn = next) {
       int wr, rd, wt;
 
@@ -4448,7 +4536,75 @@ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb)
          alive_bars.set(rd);
    }
 
+   // What is still pending when the block ends, with the registers each barrier protects.
+   if (waitAllAtEntry)
+      out.clear();
+   else
+      out = in;
+   for (insn = bb->getEntry(); insn != NULL; insn = insn->next) {
+      const int wt = getWtDepBar(insn), wr = getWrDepBar(insn), rd = getRdDepBar(insn);
+      for (int b = 0; b < 6; ++b)
+         if (wt & (1 << b))
+            out.drop(b);
+      if (wr >= 6 && rd >= 6)
+         continue;
+      uint32_t reads[BarMasks::WORDS] = {}, writes[BarMasks::WORDS] = {};
+      insnRegBits(insn, reads, writes);
+      if (wr < 6) {
+         out.live |= 1 << wr;
+         for (int w = 0; w < BarMasks::WORDS; ++w) {
+            out.rd[wr][w] |= writes[w];
+            out.wr[wr][w] |= writes[w];
+         }
+      }
+      if (rd < 6) {
+         out.live |= 1 << rd;
+         for (int w = 0; w < BarMasks::WORDS; ++w)
+            out.wr[rd][w] |= reads[w];
+      }
+   }
+
    return true;
+}
+
+void
+SchedDataCalculatorGM107::addRegBits(const Value *v, uint32_t *m)
+{
+   if (!v)
+      return;
+   switch (v->reg.file) {
+   case FILE_GPR: {
+      const int id = v->reg.data.id;
+      if (id < 0 || id >= 255)
+         return;
+      const int n = MAX2(1, v->reg.size / 4);
+      for (int r = id; r < id + n && r < 255; ++r)
+         m[r / 32] |= 1u << (r % 32);
+      return;
+   }
+   case FILE_PREDICATE:
+      if (v->reg.data.id >= 0 && v->reg.data.id < 7)
+         m[(256 + v->reg.data.id) / 32] |= 1u << ((256 + v->reg.data.id) % 32);
+      return;
+   case FILE_FLAGS:
+      m[264 / 32] |= 1u << (264 % 32);
+      return;
+   default:
+      return;
+   }
+}
+
+void
+SchedDataCalculatorGM107::insnRegBits(const Instruction *insn, uint32_t *reads, uint32_t *writes)
+{
+   for (int s = 0; insn->srcExists(s); ++s) {
+      addRegBits(insn->src(s).rep(), reads);
+      for (int d = 0; d < 2; ++d)
+         if (insn->src(s).isIndirect(d))
+            addRegBits(insn->getIndirect(s, d), reads);
+   }
+   for (int d = 0; insn->defExists(d); ++d)
+      addRegBits(insn->def(d).rep(), writes);
 }
 
 bool
@@ -4461,7 +4617,309 @@ SchedDataCalculatorGM107::visit(Function *func)
    scoreBoards.resize(func->cfg.getSize());
    for (size_t i = 0; i < scoreBoards.size(); ++i)
       scoreBoards[i].wipe();
+
+   for (int i = 0; i < func->bbCount; ++i)
+      for (Instruction *insn = func->bbArray[i]->getEntry(); insn; insn = insn->next)
+         insn->sched = 0x7e0;
+
+   if (!debug_get_bool_option("NV50_PROG_SCHED", true))
+      return true;
+
+   // Insert read/write dependency barriers for instructions which don't
+   // operate at a fixed latency.
+   computeBarrierFlow(func);
    return true;
+}
+
+// Dependency barriers across blocks. Successors come from the instructions themselves (branch targets, fall-through,
+// the region a SYNC/BRK/CONT/RET returns to), not only from the CFG: some passes redirect branches without updating
+// it. The barriers pending at each block entry are the union of what its predecessors leave pending, iterated to a
+// fixed point over loops. Anything that cannot be resolved falls back to waiting on every barrier at block entry.
+bool
+SchedDataCalculatorGM107::computeBarrierFlow(Function *func)
+{
+   const int n = func->bbCount;
+   std::unordered_map<const BasicBlock *, int> index;
+   for (int i = 0; i < n; ++i)
+      index[func->bbArray[i]] = i;
+
+   struct Region { int kind, start, end; };
+   struct Pop { const Instruction *insn; int block, kind; };
+   std::vector<Region> regions;
+   std::vector<Pop> pops;
+   std::vector<std::vector<int> > succ(n), pred(n);
+
+   barLocalOnly = getenv("UAM_BAR_LOCAL") != NULL;
+   exitRets.clear();
+
+   for (int i = 0; i < n; ++i) {
+      BasicBlock *bb = func->bbArray[i];
+
+      for (Graph::EdgeIterator ei = bb->cfg.outgoing(); !ei.end(); ei.next()) {
+         auto it = index.find(BasicBlock::get(ei.getNode()));
+         if (it != index.end())
+            succ[i].push_back(it->second);
+      }
+
+      for (Instruction *insn = bb->getEntry(); insn; insn = insn->next) {
+         int kind = -1;
+         switch (insn->op) {
+         case OP_JOINAT:   kind = 0; break;
+         case OP_PREBREAK: kind = 1; break;
+         case OP_PRECONT:  kind = 2; break;
+         case OP_PRERET:   kind = 3; break;
+         case OP_JOIN:     pops.push_back({insn, i, 0}); break;
+         case OP_BREAK:    pops.push_back({insn, i, 1}); break;
+         case OP_CONT:     pops.push_back({insn, i, 2}); break;
+         case OP_RET:      pops.push_back({insn, i, 3}); break;
+         case OP_CALL:     barLocalOnly = true; break;
+         case OP_BRA: {
+            const FlowInstruction *f = insn->asFlow();
+            auto it = f && !f->indirect && f->target.bb ? index.find(f->target.bb) : index.end();
+            if (it == index.end())
+               barLocalOnly = true;
+            else
+               succ[i].push_back(it->second);
+            break;
+         }
+         default:
+            break;
+         }
+         if (kind >= 0) {
+            const FlowInstruction *f = insn->asFlow();
+            auto it = f && f->target.bb ? index.find(f->target.bb) : index.end();
+            if (it == index.end() || it->second <= i)
+               barLocalOnly = true;
+            else
+               regions.push_back({kind, i, it->second});
+         }
+      }
+
+      const Instruction *last = bb->getExit();
+      const bool jumps = last && !last->getPredicate() &&
+                         (last->op == OP_BRA || last->op == OP_EXIT || last->op == OP_RET ||
+                          last->op == OP_BREAK || last->op == OP_CONT || last->op == OP_JOIN);
+      if (!jumps && i + 1 < n)
+         succ[i].push_back(i + 1);
+   }
+
+   // a SYNC/BRK/CONT/RET goes to the target of a region around it: take every such region (a superset is safe)
+   for (const Pop &p : pops) {
+      bool found = false;
+      for (const Region &r : regions) {
+         if (r.kind == p.kind && r.start <= p.block && p.block < r.end) {
+            succ[p.block].push_back(r.end);
+            found = true;
+         }
+      }
+      if (!found) {
+         if (p.kind == 3)
+            exitRets.insert(p.insn);
+         else
+            barLocalOnly = true;
+      }
+   }
+
+   for (int i = 0; i < n; ++i)
+      for (int s : succ[i])
+         pred[s].push_back(i);
+
+   barIn.assign(n, BarMasks());
+   barOut.assign(n, BarMasks());
+   for (int iter = 0; ; ++iter) {
+      bool changed = false;
+      for (int i = 0; i < n; ++i) {
+         BasicBlock *bb = func->bbArray[i];
+         BarMasks in = barIn[i];
+         if (!barLocalOnly)
+            for (int p : pred[i])
+               in.merge(barOut[p]);
+         else
+            in.clear();
+         barIn[i] = in;
+
+         for (Instruction *insn = bb->getEntry(); insn; insn = insn->next)
+            insn->sched = 0x7e0;
+         BarMasks out;
+         insertBarriers(bb, in, barLocalOnly && bb->cfg.incidentCount() > 0, out);
+         if (!(out == barOut[i]))
+            changed = true;
+         barOut[i] = out;
+      }
+      if (barLocalOnly || !changed)
+         break;
+      if (iter >= 64)
+         barLocalOnly = true; // one more pass, the old way
+   }
+
+   if (getenv("UAM_VERIFY_BARRIERS"))
+      verifyBarriers(func);
+   return true;
+}
+
+// Debug check, independent of the region approximation above: walk every path with the real SSY/PBK/PCNT/PRET
+// stack and report a read or write of a register that a pending barrier still protects.
+int
+SchedDataCalculatorGM107::verifyBarriers(Function *func)
+{
+   const int n = func->bbCount;
+   std::unordered_map<const BasicBlock *, int> index;
+   for (int i = 0; i < n; ++i)
+      index[func->bbArray[i]] = i;
+
+   struct State { int block; std::vector<std::pair<int, int> > stack; BarMasks bars; };
+   std::map<std::pair<int, std::vector<std::pair<int, int> > >, BarMasks> seen;
+   std::vector<State> work;
+   std::set<const Instruction *> reported;
+   int hazards = 0, steps = 0;
+   if (!n)
+      return 0;
+   State st0;
+   st0.block = 0;
+   st0.bars.clear();
+   work.push_back(st0);
+
+   auto push = [&](int block, const std::vector<std::pair<int, int> > &stack, const BarMasks &bars) {
+      if (block < 0 || block >= n || stack.size() > 32)
+         return;
+      auto key = std::make_pair(block, stack);
+      auto it = seen.find(key);
+      if (it != seen.end()) {
+         BarMasks m = it->second;
+         m.merge(bars);
+         if (m == it->second)
+            return;
+         it->second = m;
+         work.push_back({block, stack, m});
+      } else {
+         seen[key] = bars;
+         work.push_back({block, stack, bars});
+      }
+   };
+   auto targetOf = [&](const Instruction *insn) {
+      const FlowInstruction *f = insn->asFlow();
+      if (!f || f->indirect || !f->target.bb)
+         return -1;
+      auto it = index.find(f->target.bb);
+      return it == index.end() ? -1 : it->second;
+   };
+
+   while (!work.empty() && ++steps < 200000) {
+      State cur = work.back();
+      work.pop_back();
+      BarMasks bars = cur.bars;
+      std::vector<std::pair<int, int> > stack = cur.stack;
+      bool fallthrough = true;
+
+      for (Instruction *insn = func->bbArray[cur.block]->getEntry(); insn; insn = insn->next) {
+         const int wt = getWtDepBar(insn), wr = getWrDepBar(insn), rd = getRdDepBar(insn);
+         for (int b = 0; b < 6; ++b)
+            if (wt & (1 << b))
+               bars.drop(b);
+         uint32_t reads[BarMasks::WORDS] = {}, writes[BarMasks::WORDS] = {};
+         insnRegBits(insn, reads, writes);
+         int badBar = -1, badReg = -1;
+         for (int b = 0; b < 6; ++b)
+            for (int w = 0; w < BarMasks::WORDS; ++w) {
+               const uint32_t m = (reads[w] & bars.rd[b][w]) | (writes[w] & bars.wr[b][w]);
+               if (m) {
+                  badBar = b;
+                  badReg = w * 32 + ffs(m) - 1;
+               }
+            }
+         if (badBar >= 0 && reported.insert(insn).second) {
+            ++hazards;
+            fprintf(stderr, "BARRIER HAZARD bb %i insn %i op %i bar %i reg %i\n", cur.block, insn->serial, (int)insn->op,
+                    badBar, badReg);
+            if (getenv("UAM_VERIFY_BARRIERS")[0] == '2')
+               insn->print();
+         }
+         if (wr < 6) {
+            bars.live |= 1 << wr;
+            for (int w = 0; w < BarMasks::WORDS; ++w) {
+               bars.rd[wr][w] |= writes[w];
+               bars.wr[wr][w] |= writes[w];
+            }
+         }
+         if (rd < 6) {
+            bars.live |= 1 << rd;
+            for (int w = 0; w < BarMasks::WORDS; ++w)
+               bars.wr[rd][w] |= reads[w];
+         }
+
+         const bool pred = insn->getPredicate() != NULL;
+         int kind = -1;
+         switch (insn->op) {
+         case OP_JOINAT:   kind = 0; break;
+         case OP_PREBREAK: kind = 1; break;
+         case OP_PRECONT:  kind = 2; break;
+         case OP_PRERET:   kind = 3; break;
+         default: break;
+         }
+         if (kind >= 0) {
+            const int t = targetOf(insn);
+            if (t < 0) {
+               fprintf(stderr, "BARRIER VERIFY: unresolved push\n");
+               return -1;
+            }
+            if (pred) {
+               // predicate false: no push; explore the rest of the block from a copy
+               // (approximation: continue with the push, the other case is covered by the region union)
+            }
+            stack.push_back(std::make_pair(kind, t));
+            continue;
+         }
+         int popKind = -1;
+         switch (insn->op) {
+         case OP_JOIN:  popKind = 0; break;
+         case OP_BREAK: popKind = 1; break;
+         case OP_CONT:  popKind = 2; break;
+         case OP_RET:   popKind = 3; break;
+         default: break;
+         }
+         if (popKind >= 0) {
+            int k = (int)stack.size() - 1;
+            while (k >= 0 && stack[k].first != popKind)
+               --k;
+            if (k < 0) {
+               if (popKind != 3) {
+                  fprintf(stderr, "BARRIER VERIFY: pop without push bb %i\n", cur.block);
+                  return -1;
+               }
+               // leaves the function
+            } else {
+               std::vector<std::pair<int, int> > s2(stack.begin(), stack.begin() + k + (popKind == 2 ? 1 : 0));
+               push(stack[k].second, s2, bars);
+            }
+            if (!pred) {
+               fallthrough = false;
+               break;
+            }
+            continue;
+         }
+         if (insn->op == OP_BRA) {
+            const int t = targetOf(insn);
+            if (t < 0) {
+               fprintf(stderr, "BARRIER VERIFY: unresolved branch\n");
+               return -1;
+            }
+            push(t, stack, bars);
+            if (!pred) {
+               fallthrough = false;
+               break;
+            }
+         }
+         if (insn->op == OP_EXIT && !pred) {
+            fallthrough = false;
+            break;
+         }
+      }
+      if (fallthrough)
+         push(cur.block + 1, stack, bars);
+   }
+   if (hazards || steps >= 200000)
+      fprintf(stderr, "BARRIER VERIFY: %i hazards%s\n", hazards, steps >= 200000 ? " (step limit)" : "");
+   return hazards;
 }
 
 bool
@@ -4470,17 +4928,8 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
    Instruction *insn, *next = NULL;
    int cycle = 0;
 
-   for (Instruction *insn = bb->getEntry(); insn; insn = insn->next) {
-      /*XXX*/
-      insn->sched = 0x7e0;
-   }
-
    if (!debug_get_bool_option("NV50_PROG_SCHED", true))
       return true;
-
-   // Insert read/write dependency barriers for instructions which don't
-   // operate at a fixed latency.
-   insertBarriers(bb);
 
    score = &scoreBoards.at(bb->getId());
 
@@ -4496,18 +4945,6 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
    INFO("=== BB:%i initial scores\n", bb->getId());
    score->print(cycle);
 #endif
-
-   // Because barriers are allocated locally (intra-BB), we have to make sure
-   // that all produced barriers have been consumed before entering inside a
-   // new basic block. The best way is to do a global allocation pre RA but
-   // it's really more difficult, especially because of the phi nodes. Anyways,
-   // it seems like that waiting on a barrier which has already been consumed
-   // doesn't add any additional cost, it's just not elegant!
-   Instruction *start = bb->getEntry();
-   if (start && bb->cfg.incidentCount() > 0) {
-      for (int b = 0; b < 6; b++)
-         emitWtDepBar(start, b);
-   }
 
    for (insn = bb->getEntry(); insn && insn->next; insn = insn->next) {
       next = insn->next;
