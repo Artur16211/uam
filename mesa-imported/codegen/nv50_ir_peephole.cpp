@@ -4007,12 +4007,123 @@ private:
    virtual bool visit(BasicBlock *);
 };
 
+// How an instruction takes part in memory ordering, for moving instructions past each other: register
+// dependencies are checked elsewhere (isCommutationLegal), this is about memory and side effects.
+enum MemoryOrderClass
+{
+   MEMORY_NONE,   // touches no memory
+   MEMORY_READ,   // reads memory that the program can also write
+   MEMORY_WRITE,  // writes memory
+   MEMORY_FENCE,  // orders, kills or synchronises: nothing that touches memory may cross it
+};
+
+static MemoryOrderClass
+getMemoryOrderClass(const Instruction *insn)
+{
+   switch (insn->op) {
+   case OP_LOAD:
+      // constant buffers cannot be written by the program
+      if (insn->src(0).getFile() == FILE_MEMORY_CONST)
+         return MEMORY_NONE;
+      return MEMORY_READ;
+   case OP_VFETCH:
+   case OP_PFETCH:
+   case OP_AFETCH:
+   case OP_LINTERP:
+   case OP_PINTERP:
+   case OP_TEX:
+   case OP_TXB:
+   case OP_TXL:
+   case OP_TXF:
+   case OP_TXQ:
+   case OP_TXD:
+   case OP_TXG:
+   case OP_TXLQ:
+   case OP_SULDB:
+   case OP_SULDP:
+   case OP_PIXLD:
+      return MEMORY_READ;
+   case OP_STORE:
+   case OP_EXPORT:
+   case OP_ATOM:
+   case OP_SUSTB:
+   case OP_SUSTP:
+   case OP_SUREDB:
+   case OP_SUREDP:
+      return MEMORY_WRITE;
+   case OP_DISCARD:
+   case OP_BAR:
+   case OP_MEMBAR:
+   case OP_EMIT:
+   case OP_RESTART:
+   case OP_TEXBAR:
+   case OP_CCTL:
+   case OP_WRSV:
+   case OP_RDSV:
+   case OP_QUADON:
+   case OP_QUADPOP:
+   case OP_SHFL:
+   case OP_VOTE:
+      return MEMORY_FENCE;
+   default:
+      return insn->fixed ? MEMORY_FENCE : MEMORY_NONE;
+   }
+}
+
+// The memory a read or write touches, in groups that cannot alias each other: shader inputs, shader outputs,
+// shared, local, and the rest (global memory, images and textures may all be the same buffer)
+static int
+getMemorySpace(const Instruction *insn)
+{
+   if (insn->asTex() || !insn->srcExists(0))
+      return FILE_MEMORY_GLOBAL;
+   switch (insn->src(0).getFile()) {
+   case FILE_SHADER_INPUT:
+   case FILE_SHADER_OUTPUT:
+   case FILE_MEMORY_SHARED:
+   case FILE_MEMORY_LOCAL:
+      return insn->src(0).getFile();
+   default:
+      return FILE_MEMORY_GLOBAL;
+   }
+}
+
+// Whether a and b must keep their order for memory and side effects
+static bool
+isMemoryOrdered(const Instruction *a, const Instruction *b)
+{
+   MemoryOrderClass ca = getMemoryOrderClass(a), cb = getMemoryOrderClass(b);
+   if (ca == MEMORY_NONE || cb == MEMORY_NONE)
+      return false;
+   if (ca == MEMORY_FENCE || cb == MEMORY_FENCE)
+      return true;
+   // two reads may pass each other; a write orders against anything touching the same memory
+   if (ca == MEMORY_READ && cb == MEMORY_READ)
+      return false;
+   if (getMemorySpace(a) != getMemorySpace(b))
+      return false;
+   // in the same memory, accesses at fixed addresses that do not overlap may pass each other
+   if (!a->asTex() && !b->asTex() && a->srcExists(0) && b->srcExists(0) &&
+       a->src(0).getFile() == b->src(0).getFile() &&
+       !a->src(0).isIndirect(0) && !b->src(0).isIndirect(0) &&
+       !a->src(0).isIndirect(1) && !b->src(0).isIndirect(1)) {
+      const Symbol *sa = a->getSrc(0)->asSym(), *sb = b->getSrc(0)->asSym();
+      if (sa && sb && sa->reg.fileIndex == sb->reg.fileIndex && sa->reg.size && sb->reg.size) {
+         int32_t a0 = sa->reg.data.offset, a1 = a0 + sa->reg.size;
+         int32_t b0 = sb->reg.data.offset, b1 = b0 + sb->reg.size;
+         if (a1 <= b0 || b1 <= a0)
+            return false;
+      }
+   }
+   return true;
+}
+
 static bool
 isChainedCommutationLegal(Instruction *a, Instruction *b)
 {
    Instruction *it = b->prev;
    do {
-      if (!it->isCommutationLegal(b))
+      if (!it->isCommutationLegal(b) || isMemoryOrdered(it, b))
          return false;
       it = it->prev;
    } while (it != a);

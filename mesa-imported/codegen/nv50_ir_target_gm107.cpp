@@ -296,6 +296,9 @@ getDualIssueClass(const Instruction *insn)
 static bool
 readsConstantBank(const Instruction *insn)
 {
+   // texture and surface instructions read their handle from a constant buffer
+   if (insn->asTex())
+      return true;
    for (int s = 0; insn->srcExists(s); ++s)
       if (insn->src(s).getFile() == FILE_MEMORY_CONST)
          return true;
