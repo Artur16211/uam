@@ -4927,7 +4927,10 @@ PostRaPredicateTarget::visit(BasicBlock *bb)
       bb->insertBefore(bra, i);
    }
    if (tail) {
-      bra->asFlow()->target.bb = tail->asFlow()->target.bb;
+      // the branch now goes where the emptied block went: the graph must say so, later passes (merging blocks
+      // that only fall into each other) rely on every branch to a block being one of its incoming edges
+      BasicBlock *to = tail->asFlow()->target.bb;
+      bra->asFlow()->target.bb = to;
       delete_Instruction(prog, tail);
    }
    return true;
@@ -4949,6 +4952,13 @@ PostRaMergeChains::visit(Function *fn)
    std::vector<BasicBlock *> order;
    for (IteratorRef it = fn->cfg.iteratorCFG(); !it->end(); it->next())
       order.push_back(BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get())));
+   // flattening redirects branches to blocks that only branch on (tryPropagateBranch) without updating the graph:
+   // count the flow instructions that target each block, not only its incoming edges
+   std::map<BasicBlock *, int> targeted;
+   for (size_t b = 0; b < order.size(); ++b)
+      for (Instruction *i = order[b]->getEntry(); i; i = i->next)
+         if (i->asFlow() && i->asFlow()->target.bb && !i->asFlow()->builtin)
+            ++targeted[i->asFlow()->target.bb];
    BasicBlock *cur = NULL;
    std::set<BasicBlock *> chain;
    for (size_t b = 0; b < order.size(); ++b) {
@@ -4962,6 +4972,8 @@ PostRaMergeChains::visit(Function *fn)
          else
             merge = false;
       }
+      if (merge && targeted[bb] > (fallBra ? 1 : 0))
+         merge = false;
       if (merge)
          for (Graph::EdgeIterator ei = bb->cfg.incident(); !ei.end(); ei.next())
             if (!chain.count(BasicBlock::get(ei.getNode())) || ei.getType() == Graph::Edge::BACK)
