@@ -4830,6 +4830,71 @@ PredicateCSE::visit(Function *fn)
    return true;
 }
 
+// uam: an if/else whose then part is too long to flatten keeps a branch to the else part, and when that part is a
+// register copy or two (from resolving phis) the then part ends with a branch over it. The few instructions of a block
+// reached only by a conditional branch run predicated by that branch's condition right before it instead, and the
+// branch goes where that block went: the block is left empty and the branch over it is dropped at emission.
+class PostRaPredicateTarget : public Pass
+{
+private:
+   virtual bool visit(BasicBlock *);
+};
+
+bool
+PostRaPredicateTarget::visit(BasicBlock *bb)
+{
+   Instruction *bra = bb->getExit();
+   if (!bra || bra->op != OP_BRA || !bra->asFlow() || bra->predSrc < 0 || bra->join || bra->fixed ||
+       (bra->cc != CC_P && bra->cc != CC_NOT_P))
+      return true;
+   Value *pred = bra->getPredicate();
+   if (!pred || pred->reg.file != FILE_PREDICATE)
+      return true;
+   BasicBlock *t = bra->asFlow()->target.bb;
+   if (!t || t == bb || t->cfg.incidentCount() != 1 || t->joinAt)
+      return true;
+   // the branch must split into two different blocks: the fall-through path may not reach the target
+   int outs = 0;
+   for (Graph::EdgeIterator ei = bb->cfg.outgoing(); !ei.end(); ei.next()) {
+      ++outs;
+      if (ei.getType() == Graph::Edge::BACK)
+         return true;
+   }
+   if (outs != 2)
+      return true;
+   const Target *targ = prog->getTarget();
+   int n = 0;
+   Instruction *tail = NULL;
+   for (Instruction *i = t->getEntry(); i; i = i->next) {
+      if (i->asFlow()) {
+         // only an unconditional branch may end it
+         if (i->next || i->op != OP_BRA || i->predSrc >= 0 || i->join || i->fixed)
+            return true;
+         tail = i;
+         break;
+      }
+      if (i->getPredicate() || i->join || i->fixed || i->isNop() || !targ->mayPredicate(i, pred) || ++n > 3)
+         return true;
+      for (int d = 0; i->defExists(d); ++d)
+         if (i->getDef(d)->reg.file == FILE_PREDICATE || i->getDef(d)->reg.file == FILE_FLAGS)
+            return true;
+   }
+   if (n == 0)
+      return true;
+   Instruction *next;
+   for (Instruction *i = t->getEntry(); i && i != tail; i = next) {
+      next = i->next;
+      t->remove(i);
+      i->setPredicate(bra->cc, pred);
+      bb->insertBefore(bra, i);
+   }
+   if (tail) {
+      bra->asFlow()->target.bb = tail->asFlow()->target.bb;
+      delete_Instruction(prog, tail);
+   }
+   return true;
+}
+
 // uam: flattening predicates the body of short conditionals but leaves every one a separate block, run one after the
 // other with no branch between them. Each block boundary stops the scheduler, and the scheduling data waits for every
 // dependency barrier on entry to a block. A block whose predecessors all fall into it from the blocks just merged
@@ -5179,6 +5244,7 @@ Program::optimizePostRA(int level)
    RUN_PASS(2, FlatteningPass, run);
    RUN_PASS(2, PostRaLoadPropagation, run);
    RUN_PASS(2, PostRaCopyElim, run);
+   RUN_PASS(2, PostRaPredicateTarget, run);
    RUN_PASS(2, PostRaMergeChains, run);
    RUN_PASS(2, PostRaRedundantElim, run);
    RUN_PASS(2, PostRaScheduler, run);
