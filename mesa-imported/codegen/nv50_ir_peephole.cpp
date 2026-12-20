@@ -3966,15 +3966,14 @@ MergeInterpolations::visit(Function *fn)
             same.push_back(b);
       if (same.empty())
          continue;
+      // the copy kept goes where it precedes every other copy and its uses: right after w's definition, or at the
+      // head of the entry block (a copy already in the entry block may come before the kept one's old place)
       Instruction *keep = all[a];
-      if (keep->bb != entry) {
-         keep->bb->remove(keep);
-         Instruction *exit = entry->getExit();
-         if (exit && exit->asFlow())
-            entry->insertBefore(exit, keep);
-         else
-            entry->insertTail(keep);
-      }
+      keep->bb->remove(keep);
+      if (keep->op == OP_PINTERP)
+         entry->insertAfter(keep->getSrc(1)->getUniqueInsn(), keep);
+      else
+         entry->insertHead(keep);
       for (size_t k = 0; k < same.size(); ++k) {
          Instruction *dup = all[same[k]];
          dup->def(0).replace(keep->getDef(0), false);
