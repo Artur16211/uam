@@ -54,6 +54,7 @@
 #include "ast.h"
 #include "compiler/glsl_types.h"
 #include "util/hash_table.h"
+#include "util/set.h"
 #include "main/mtypes.h"
 #include "main/macros.h"
 #include "main/shaderobj.h"
@@ -807,6 +808,135 @@ find_innermost_array_index(ir_rvalue *rv)
 
    return NULL;
 }
+
+/* uam: the right operand of && and || is evaluated inside a branch only so that its side effects follow the
+ * short-circuit rule. When it has none, branching only hides the condition from the back end: the result becomes a
+ * boolean in a register that every later use converts back into a predicate. This checks that the right operand's
+ * instructions are free of side effects, cannot fault and are cheap, so that both operands can be evaluated
+ * unconditionally and combined with logic_and / logic_or, which the back end folds into one predicate. */
+namespace {
+
+class pure_operand_visitor : public ir_hierarchical_visitor {
+public:
+   pure_operand_visitor() : ok(true), cost(0), depth(0)
+   {
+      declared = _mesa_pointer_set_create(NULL);
+   }
+
+   ~pure_operand_visitor()
+   {
+      _mesa_set_destroy(declared, NULL);
+   }
+
+   bool check(exec_list *instructions)
+   {
+      visit_list_elements(this, instructions, false);
+      return ok && cost <= max_cost;
+   }
+
+   virtual ir_visitor_status visit(ir_variable *var)
+   {
+      if (depth == 0)
+         _mesa_set_add(declared, var);
+      return visit_continue;
+   }
+
+   virtual ir_visitor_status visit(ir_dereference_variable *deref)
+   {
+      const ir_variable *var = deref->var;
+      if (var->data.mode == ir_var_shader_storage ||
+          var->data.mode == ir_var_shader_shared ||
+          var->type->contains_image() || var->type->contains_atomic())
+         return fail();
+      return visit_continue;
+   }
+
+   virtual ir_visitor_status visit_enter(ir_dereference_array *deref)
+   {
+      /* a computed index may be out of bounds where the branch would not run */
+      if (!deref->array_index->as_constant())
+         return fail();
+      return visit_continue;
+   }
+
+   virtual ir_visitor_status visit_enter(ir_assignment *assign)
+   {
+      /* only temporaries the operand itself declared */
+      if (depth == 0) {
+         ir_variable *var = assign->lhs->variable_referenced();
+         if (!var || !_mesa_set_search(declared, var))
+            return fail();
+      }
+      return visit_continue;
+   }
+
+   virtual ir_visitor_status visit_leave(ir_expression *)
+   {
+      cost++;
+      return cost > max_cost ? fail() : visit_continue;
+   }
+
+   virtual ir_visitor_status visit_enter(ir_call *call)
+   {
+      ir_function_signature *sig = call->callee;
+      if (!sig->is_builtin() || sig->is_intrinsic() || depth >= 4)
+         return fail();
+      foreach_in_list(ir_variable, param, &sig->parameters) {
+         if (param->data.mode != ir_var_function_in &&
+             param->data.mode != ir_var_const_in)
+            return fail();
+      }
+      if (depth == 0 && call->return_deref) {
+         ir_variable *var = call->return_deref->variable_referenced();
+         if (!var || !_mesa_set_search(declared, var))
+            return fail();
+      }
+      cost++;
+      depth++;
+      visit_list_elements(this, &sig->body, false);
+      depth--;
+      return ok ? visit_continue : visit_stop;
+   }
+
+   virtual ir_visitor_status visit_enter(ir_return *)
+   {
+      return depth > 0 ? visit_continue : fail();
+   }
+
+   virtual ir_visitor_status visit_enter(ir_texture *) { return fail(); }
+   virtual ir_visitor_status visit_enter(ir_discard *) { return fail(); }
+   virtual ir_visitor_status visit_enter(ir_if *) { return fail(); }
+   virtual ir_visitor_status visit_enter(ir_loop *) { return fail(); }
+   virtual ir_visitor_status visit(ir_loop_jump *) { return fail(); }
+   virtual ir_visitor_status visit(ir_barrier *) { return fail(); }
+   virtual ir_visitor_status visit_enter(ir_emit_vertex *) { return fail(); }
+   virtual ir_visitor_status visit_enter(ir_end_primitive *) { return fail(); }
+
+private:
+   ir_visitor_status fail()
+   {
+      ok = false;
+      return visit_stop;
+   }
+
+   static const int max_cost = 12;
+   bool ok;
+   int cost;
+   int depth;
+   struct set *declared;
+};
+
+} /* anonymous namespace */
+
+static bool
+is_pure_cheap_operand(exec_list *instructions)
+{
+   if (getenv("UAM_SHORT_CIRCUIT_ALWAYS"))
+      return false;
+   pure_operand_visitor v;
+   return v.check(instructions);
+}
+
 
 /**
  * Validates that a value can be assigned to a location with a specified type
@@ -1591,7 +1721,8 @@ ast_expression::do_hir(exec_list *instructions,
       op[1] = get_scalar_boolean_operand(&rhs_instructions, state, this, 1,
                                          "RHS", &error_emitted);
 
-      if (rhs_instructions.is_empty()) {
+      if (rhs_instructions.is_empty() || is_pure_cheap_operand(&rhs_instructions)) {
+         instructions->append_list(&rhs_instructions);
          result = new(ctx) ir_expression(ir_binop_logic_and, op[0], op[1]);
       } else {
          ir_variable *const tmp = new(ctx) ir_variable(glsl_type::bool_type,
@@ -1625,7 +1756,8 @@ ast_expression::do_hir(exec_list *instructions,
       op[1] = get_scalar_boolean_operand(&rhs_instructions, state, this, 1,
                                          "RHS", &error_emitted);
 
-      if (rhs_instructions.is_empty()) {
+      if (rhs_instructions.is_empty() || is_pure_cheap_operand(&rhs_instructions)) {
+         instructions->append_list(&rhs_instructions);
          result = new(ctx) ir_expression(ir_binop_logic_or, op[0], op[1]);
       } else {
          ir_variable *const tmp = new(ctx) ir_variable(glsl_type::bool_type,
