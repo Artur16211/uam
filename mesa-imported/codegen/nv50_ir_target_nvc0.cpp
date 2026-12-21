@@ -489,6 +489,9 @@ TargetNVC0::isModSupported(const Instruction *insn, int s, Modifier mod) const
       case OP_XMAD:
          break;
       case OP_SET:
+      case OP_SET_AND: // uam: FSET/FSETP encode abs/neg in the combined forms too
+      case OP_SET_OR:
+      case OP_SET_XOR:
          if (insn->sType != TYPE_F32)
             return false;
          break;
