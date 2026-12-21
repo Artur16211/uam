@@ -4909,6 +4909,139 @@ isBoolValue(Value *v, int depth)
    }
 }
 
+// uam: whether a 32-bit integer value is 0, 1 or -1 (any of them meaning true when nonzero): booleans, constants,
+// |b|, -b and logic on such values, also through phis. For these, (a & b) != 0 is a != 0 && b != 0.
+static bool
+isBoolLike(Value *v, int depth)
+{
+   if (depth > 6)
+      return false;
+   ImmediateValue *imm = v->asImm();
+   if (imm)
+      return imm->reg.data.s32 >= -1 && imm->reg.data.s32 <= 1;
+   Instruction *i = v->getUniqueInsn();
+   if (!i || typeSizeof(i->dType) != 4 || i->predSrc >= 0 || !i->defExists(0) || i->defExists(1) ||
+       i->getDef(0)->reg.file != FILE_GPR)
+      return false;
+   switch (i->op) {
+   case OP_SET: case OP_SET_AND: case OP_SET_OR: case OP_SET_XOR:
+      return !isFloatType(i->dType);
+   case OP_AND: case OP_OR:
+      return !i->src(0).mod && !i->src(1).mod && isBoolLike(i->getSrc(0), depth + 1) &&
+             isBoolLike(i->getSrc(1), depth + 1);
+   case OP_NOT:
+      return !i->src(0).mod && isBoolValue(i->getSrc(0), depth + 1);
+   case OP_ABS: case OP_NEG:
+      return !isFloatType(i->dType) && !i->src(0).mod && isBoolLike(i->getSrc(0), depth + 1);
+   case OP_MOV:
+      return !i->src(0).mod && isBoolLike(i->getSrc(0), depth + 1);
+   case OP_PHI:
+      for (int s = 0; i->srcExists(s); ++s)
+         if (!isBoolLike(i->getSrc(s), depth + 1))
+            return false;
+      return true;
+   default:
+      return false;
+   }
+}
+
+// uam: a branch on (a | b) != 0 or (a & b) != 0 of integer booleans (code that keeps conditions in registers, as
+// decompiled shaders do) tests the register made by the logic op, so every comparison feeding it is first turned
+// into a register value and the result back into a predicate. This rebuilds the test as one chain of comparisons
+// combined through the predicate input of SET_AND / SET_OR (FSETP/ISETP ... AND/OR P): leaves that are comparisons
+// compare their own sources, other leaves compare the register with 0.
+class BoolTestBuilder
+{
+public:
+   BoolTestBuilder(BuildUtil *b) : bld(b), cmpLeaves(0) { }
+
+   // predicate for (v != 0), or (v == 0) when inv, combined with comb by combOp (OP_SET_AND / OP_SET_OR) if comb
+   Value *build(Value *v, bool inv, operation combOp, Value *comb, int depth)
+   {
+      Instruction *d = depth < 6 ? v->getUniqueInsn() : NULL;
+      if (d && d->predSrc < 0 && typeSizeof(d->dType) == 4 && d->defExists(0) && !d->defExists(1) &&
+          d->getDef(0)->reg.file == FILE_GPR) {
+         if (isLeafCmp(d))
+            return leafCmp(d, inv, combOp, comb);
+         if ((d->op == OP_OR || d->op == OP_AND) && !d->src(0).mod && !d->src(1).mod &&
+             (d->op == OP_OR || (isBoolLike(d->getSrc(0), 0) && isBoolLike(d->getSrc(1), 0)))) {
+            // a | b: a || b; a & b: a && b; with inv (De Morgan) the leaves invert and the operator swaps
+            const operation logic = (d->op == OP_OR) != inv ? OP_SET_OR : OP_SET_AND;
+            if (!comb || combOp == logic) {
+               Value *x = build(d->getSrc(1), inv, logic, comb, depth + 1);
+               return build(d->getSrc(0), inv, logic, x, depth + 1);
+            }
+         }
+         if ((d->op == OP_ABS || d->op == OP_NEG) && !isFloatType(d->dType) && !d->src(0).mod)
+            return build(d->getSrc(0), inv, combOp, comb, depth + 1);
+         if (d->op == OP_NOT && !d->src(0).mod && isBoolValue(d->getSrc(0), 0))
+            return build(d->getSrc(0), !inv, combOp, comb, depth + 1);
+      }
+      return leafZero(v, inv, combOp, comb);
+   }
+
+   // a dry run: how many leaves are comparisons (no instructions are made)
+   int countCmpLeaves(Value *v, bool inv, operation combOp, bool hasComb, int depth)
+   {
+      Instruction *d = depth < 6 ? v->getUniqueInsn() : NULL;
+      if (d && d->predSrc < 0 && typeSizeof(d->dType) == 4 && d->defExists(0) && !d->defExists(1) &&
+          d->getDef(0)->reg.file == FILE_GPR) {
+         if (isLeafCmp(d))
+            return 1;
+         if ((d->op == OP_OR || d->op == OP_AND) && !d->src(0).mod && !d->src(1).mod &&
+             (d->op == OP_OR || (isBoolLike(d->getSrc(0), 0) && isBoolLike(d->getSrc(1), 0)))) {
+            const operation logic = (d->op == OP_OR) != inv ? OP_SET_OR : OP_SET_AND;
+            if (!hasComb || combOp == logic)
+               return countCmpLeaves(d->getSrc(1), inv, logic, true, depth + 1) +
+                      countCmpLeaves(d->getSrc(0), inv, logic, true, depth + 1);
+         }
+         if ((d->op == OP_ABS || d->op == OP_NEG) && !isFloatType(d->dType) && !d->src(0).mod)
+            return countCmpLeaves(d->getSrc(0), inv, combOp, hasComb, depth + 1);
+         if (d->op == OP_NOT && !d->src(0).mod && isBoolValue(d->getSrc(0), 0))
+            return countCmpLeaves(d->getSrc(0), !inv, combOp, hasComb, depth + 1);
+      }
+      return 0;
+   }
+
+private:
+   static bool isLeafCmp(const Instruction *d)
+   {
+      if (d->op != OP_SET || !d->asCmp() || d->srcExists(2) || isFloatType(d->dType) ||
+          d->src(0).isIndirect(0) || d->src(1).isIndirect(0) || d->src(0).isIndirect(1) || d->src(1).isIndirect(1))
+         return false;
+      const CondCode cc = d->asCmp()->getCondition();
+      return (cc & 7) != CC_FL && (cc & 7) != CC_TR && cc < CC_NO;
+   }
+
+   Value *leafCmp(Instruction *d, bool inv, operation combOp, Value *comb)
+   {
+      CondCode cc = d->asCmp()->getCondition();
+      if (inv)
+         cc = static_cast<CondCode>(isFloatType(d->sType) ? (cc ^ 0xf) : (cc ^ 7)); // NaN: !(a < b) is a >= b unordered
+      Value *p = bld->getSSA(1, FILE_PREDICATE);
+      CmpInstruction *c = bld->mkCmp(comb ? combOp : OP_SET, cc, TYPE_U32, p, d->sType, d->getSrc(0), d->getSrc(1),
+                                     comb);
+      c->src(0).mod = d->src(0).mod;
+      c->src(1).mod = d->src(1).mod;
+      c->ftz = d->ftz;
+      c->dnz = d->dnz;
+      c->subOp = d->subOp;
+      ++cmpLeaves;
+      return p;
+   }
+
+   Value *leafZero(Value *v, bool inv, operation combOp, Value *comb)
+   {
+      Value *p = bld->getSSA(1, FILE_PREDICATE);
+      bld->mkCmp(comb ? combOp : OP_SET, inv ? CC_EQ : CC_NE, TYPE_U32, p, TYPE_U32, v, bld->mkImm(0u), comb);
+      return p;
+   }
+
+   BuildUtil *bld;
+public:
+   int cmpLeaves;
+};
+
 // uam: !b of a boolean is materialized as NOT for every use and then turned into a predicate with SET ne r, 0. For a
 // boolean b, NOT(b) != 0 is b == 0 (and NOT(b) == 0 is b != 0), so the comparison reads b with the opposite condition
 // and the NOT goes away.
@@ -5002,6 +5135,39 @@ BoolNotFold::visit(BasicBlock *bb)
       i->dnz = b->dnz;
       i->subOp = b->subOp;
       i->asCmp()->setCondition(bcc);
+   }
+
+   // Tests of logic on integer booleans: (a | b) != 0, (a & b) != 0 and their == 0 forms become one chain of
+   // comparisons combined through predicates (see BoolTestBuilder); the logic ops die when nothing else reads them.
+   if (!getenv("UAM_NO_BOOL_LOGIC_PREDS")) {
+      BuildUtil bld(func->getProgram());
+      for (Instruction *i = bb->getEntry(); i; i = i->next) {
+         if (i->op != OP_SET || !i->asCmp() || isFloatType(i->sType) || typeSizeof(i->sType) != 4 || i->predSrc >= 0 ||
+             !i->defExists(0) || i->defExists(1) || i->getDef(0)->reg.file != FILE_PREDICATE || i->srcExists(2) ||
+             i->src(0).mod || i->src(1).mod || i->getPredicate())
+            continue;
+         const CondCode cc = i->asCmp()->getCondition();
+         const bool ne = cc == CC_NE || cc == CC_NEU;
+         if (!ne && cc != CC_EQ && cc != CC_EQU)
+            continue;
+         ImmediateValue imm;
+         int s;
+         if (i->src(1).getImmediate(imm) && imm.reg.data.u32 == 0)
+            s = 0;
+         else if (i->src(0).getImmediate(imm) && imm.reg.data.u32 == 0)
+            s = 1;
+         else
+            continue;
+         Instruction *d = i->getSrc(s)->getUniqueInsn();
+         if (!d || (d->op != OP_OR && d->op != OP_AND))
+            continue;
+         BoolTestBuilder tb(&bld);
+         if (tb.countCmpLeaves(i->getSrc(s), !ne, OP_SET, false, 0) == 0)
+            continue;
+         bld.setPosition(i, false);
+         Value *p = tb.build(i->getSrc(s), !ne, OP_SET, NULL, 0);
+         i->def(0).replace(p, false); // i is left dead for DeadCodeElim
+      }
    }
 
    return true;
