@@ -1716,13 +1716,21 @@ CodeEmitterGM107::emitLOP()
          assert(!"bad src1 file");
          break;
       }
-      emitPRED (0x30);
+      if (insn->defExists(1)) {
+         // uam: predicate output, set by the result being zero / nonzero (field 0x2c: F, T, Z, NZ)
+         assert(insn->def(1).getFile() == FILE_PREDICATE);
+         emitPRED (0x30, insn->def(1));
+         emitField(0x2c, 2, insn->subOp);
+      } else {
+         emitPRED (0x30);
+      }
       emitCC   (0x2f);
       emitX    (0x2b);
       emitField(0x29, 2, lop);
       emitINV  (0x28, insn->src(1));
       emitINV  (0x27, insn->src(0));
    } else {
+      assert(!insn->defExists(1)); // LOP32I has no predicate output
       emitInsn (0x04000000);
       emitX    (0x39);
       emitINV  (0x38, insn->src(1));

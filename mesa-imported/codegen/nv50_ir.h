@@ -272,6 +272,9 @@ enum operation
 #define NV50_IR_SUBOP_XMAD_CSFU (3 << 2)
 // xmad(src0, src1, src2) + src1 << 16
 #define NV50_IR_SUBOP_XMAD_CBCC (4 << 2)
+// uam: LOP with a predicate output (def 1): the predicate is set when the result is zero / nonzero
+#define NV50_IR_SUBOP_LOP_PRED_Z  2
+#define NV50_IR_SUBOP_LOP_PRED_NZ 3
 #define NV50_IR_SUBOP_XMAD_CMODE_SHIFT 2
 #define NV50_IR_SUBOP_XMAD_CMODE_MASK (0x7 << NV50_IR_SUBOP_XMAD_CMODE_SHIFT)
 

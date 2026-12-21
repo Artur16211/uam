@@ -5170,6 +5170,55 @@ BoolNotFold::visit(BasicBlock *bb)
       }
    }
 
+   // A test of a logic result, SET ne/eq (a & b), 0 into a predicate (bit tests of flags, mostly), costs a second
+   // instruction and its latency: LOP writes the predicate itself (LOP.NZ / LOP.Z, as NVIDIA's compiler does). The
+   // register result stays, for any other reader. Only within a block, so the predicate does not live longer.
+   if (!getenv("UAM_NO_LOP_PREDICATE")) {
+      for (Instruction *i = bb->getEntry(); i; i = i->next) {
+         if (i->op != OP_SET || !i->asCmp() || isFloatType(i->sType) || typeSizeof(i->sType) != 4 || i->predSrc >= 0 ||
+             !i->defExists(0) || i->defExists(1) || i->getDef(0)->reg.file != FILE_PREDICATE || i->srcExists(2) ||
+             i->src(0).mod || i->src(1).mod)
+            continue;
+         const CondCode cc = i->asCmp()->getCondition();
+         const bool ne = cc == CC_NE || cc == CC_NEU;
+         if (!ne && cc != CC_EQ && cc != CC_EQU)
+            continue;
+         ImmediateValue imm;
+         int s;
+         if (i->src(1).getImmediate(imm) && imm.reg.data.u32 == 0)
+            s = 0;
+         else if (i->src(0).getImmediate(imm) && imm.reg.data.u32 == 0)
+            s = 1;
+         else
+            continue;
+         Instruction *d = i->getSrc(s)->getUniqueInsn();
+         if (!d || d->bb != bb || (d->op != OP_AND && d->op != OP_OR && d->op != OP_XOR) || d->predSrc >= 0 ||
+             d->defExists(1) || !d->defExists(0) || d->flagsDef >= 0 || d->flagsSrc >= 0 || d->fixed ||
+             typeSizeof(d->dType) != 4 || isFloatType(d->sType) || d->srcExists(2) || d->subOp ||
+             d->getDef(0)->reg.file != FILE_GPR || d->src(0).getFile() != FILE_GPR)
+            continue;
+         bool mods = false;
+         for (int k = 0; k < 2; ++k)
+            if (d->src(k).mod & Modifier(0xffu & ~(unsigned)NV50_IR_MOD_NOT))
+               mods = true;
+         if (mods)
+            continue;
+         // the predicate output exists only in the 20-bit immediate form, not in LOP32I
+         if (d->src(1).getFile() == FILE_IMMEDIATE) {
+            const int32_t v = d->getSrc(1)->asImm()->reg.data.s32;
+            if (v > 0x7ffff || v < -0x80000)
+               continue;
+         } else if (d->src(1).getFile() != FILE_GPR && d->src(1).getFile() != FILE_MEMORY_CONST) {
+            continue;
+         }
+         Value *p = new_LValue(func, FILE_PREDICATE);
+         p->reg.size = 1;
+         d->setDef(1, p);
+         d->subOp = ne ? NV50_IR_SUBOP_LOP_PRED_NZ : NV50_IR_SUBOP_LOP_PRED_Z;
+         i->def(0).replace(p, false); // i is left dead for DeadCodeElim
+      }
+   }
+
    return true;
 }
 
