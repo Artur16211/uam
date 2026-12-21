@@ -5972,6 +5972,46 @@ PostRADualIssue::visit(BasicBlock *bb)
 
 // =============================================================================
 
+// uam: an invariant output must be computed the same way by every shader that computes it the same way, so its
+// computation is kept exact (no contraction into MAD/FMA, no reassociation). The GLSL front end marks this per
+// variable, which in code that reuses a few variables for everything (decompiled shaders) makes the whole shader
+// precise. Here it is per value: exports of invariant outputs are marked precise by the front end, and every
+// instruction their values come from (through phis too) becomes precise; everything else optimizes normally.
+class InvariantSlice : public Pass
+{
+private:
+   virtual bool visit(Function *);
+};
+
+bool
+InvariantSlice::visit(Function *fn)
+{
+   std::vector<Instruction *> work;
+   std::set<Instruction *> seen;
+   for (IteratorRef it = fn->cfg.iteratorDFS(); !it->end(); it->next()) {
+      BasicBlock *bb = BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get()));
+      for (Instruction *i = bb->getEntry(); i; i = i->next)
+         if (i->op == OP_EXPORT && i->precise && seen.insert(i).second)
+            work.push_back(i);
+   }
+   while (!work.empty()) {
+      Instruction *i = work.back();
+      work.pop_back();
+      i->precise = 1;
+      for (int s = 0; i->srcExists(s); ++s) {
+         Value *v = i->getSrc(s);
+         if (!v || v->reg.file == FILE_IMMEDIATE)
+            continue;
+         for (Value::DefIterator d = v->defs.begin(); d != v->defs.end(); ++d) {
+            Instruction *def = (*d)->getInsn();
+            if (def && seen.insert(def).second)
+               work.push_back(def);
+         }
+      }
+   }
+   return true;
+}
+
 #define RUN_PASS(l, n, f)                       \
    if (level >= (l)) {                          \
       if (dbgFlags & NV50_IR_DEBUG_VERBOSE)     \
@@ -5988,6 +6028,7 @@ PostRADualIssue::visit(BasicBlock *bb)
 bool
 Program::optimizeSSA(int level)
 {
+   RUN_PASS(0, InvariantSlice, run);
    RUN_PASS(1, DeadCodeElim, buryAll);
    RUN_PASS(1, CopyPropagation, run);
    RUN_PASS(1, MergeSplits, run);

@@ -48,6 +48,7 @@ struct nv50_ir_varying
    unsigned regular  : 1; /* driver-specific meaning (e.g. input in sreg) */
    unsigned input    : 1; /* indicates direction of system values */
    unsigned oread    : 1; /* true if output is read from parallel TCP */
+   unsigned invariant : 1; /* uam: invariant output, its computation is kept exact (precise) */
 
    ubyte id; /* TGSI register index */
    ubyte sn; /* TGSI semantic name */

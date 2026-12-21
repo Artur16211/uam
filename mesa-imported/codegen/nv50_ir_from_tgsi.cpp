@@ -1404,6 +1404,7 @@ bool Source::scanDeclaration(const struct tgsi_full_declaration *decl)
       break;
    case TGSI_FILE_OUTPUT:
       for (i = first; i <= last; ++i, ++si) {
+         info->out[i].invariant = decl->Declaration.Invariant;
          switch (sn) {
          case TGSI_SEMANTIC_POSITION:
             if (info->type == PIPE_SHADER_FRAGMENT)
@@ -2259,8 +2260,12 @@ Converter::storeDst(const tgsi::Instruction::DstRegister dst, int c,
              viewport != NULL)
             mkOp1(OP_MOV, TYPE_U32, viewport, val);
          else
-            mkStore(OP_EXPORT, TYPE_U32, dstToSym(dst, c), ptr, val)->perPatch =
-               info->out[idx].patch;
+         {
+            Instruction *st = mkStore(OP_EXPORT, TYPE_U32, dstToSym(dst, c), ptr, val);
+            st->perPatch = info->out[idx].patch;
+            // uam: InvariantSlice keeps the computation of an invariant output exact
+            st->precise = info->out[idx].invariant;
+         }
       }
    } else
    if (f == TGSI_FILE_TEMPORARY ||
@@ -4363,7 +4368,7 @@ Converter::exportOutputs()
          if (val) {
             if (info->out[i].sn == TGSI_SEMANTIC_POSITION)
                mkOp1(OP_SAT, TYPE_F32, val, val);
-            mkStore(OP_EXPORT, TYPE_F32, sym, NULL, val);
+            mkStore(OP_EXPORT, TYPE_F32, sym, NULL, val)->precise = info->out[i].invariant;
          }
       }
    }

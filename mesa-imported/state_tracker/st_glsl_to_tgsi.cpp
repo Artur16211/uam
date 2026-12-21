@@ -210,7 +210,8 @@ static unsigned is_precise(const ir_variable *ir)
 {
    if (!ir)
       return 0;
-   return ir->data.precise || ir->data.invariant;
+   // uam: invariant outputs are kept exact per value in the back end (InvariantSlice), not per variable here
+   return ir->data.precise || (ir->data.invariant && getenv("UAM_INVARIANT_PER_VARIABLE"));
 }
 
 class variable_storage {
@@ -344,6 +345,7 @@ public:
    bool use_shared_memory;
    bool has_tex_txf_lz;
    bool precise;
+   bool has_invariant_outputs; /* uam: MAD contraction is left to the back end, which keeps them exact */
    bool need_uarl;
 
    variable_storage *find_variable_storage(ir_variable *var);
@@ -1465,7 +1467,7 @@ glsl_to_tgsi_visitor::visit(ir_expression *ir)
 
    /* Quick peephole: Emit MAD(a, b, c) instead of ADD(MUL(a, b), c)
     */
-   if (!this->precise && ir->operation == ir_binop_add) {
+   if (!this->precise && !this->has_invariant_outputs && ir->operation == ir_binop_add) {
       if (try_emit_mad(ir, 1))
          return;
       if (try_emit_mad(ir, 0))
@@ -4762,6 +4764,7 @@ glsl_to_tgsi_visitor::glsl_to_tgsi_visitor()
    ctx = NULL;
    prog = NULL;
    precise = 0;
+   has_invariant_outputs = false;
    need_uarl = false;
    shader_program = NULL;
    shader = NULL;
@@ -7212,6 +7215,13 @@ get_mesa_program_tgsi(struct gl_context *ctx,
       lower_output_reads(shader->Stage, shader->ir);
 
    /* Emit intermediate IR for main(). */
+   v->has_invariant_outputs = false;
+   if (!getenv("UAM_INVARIANT_PER_VARIABLE"))
+      foreach_in_list(ir_instruction, node, shader->ir) {
+         ir_variable *var = node->as_variable();
+         if (var && var->data.mode == ir_var_shader_out && var->data.invariant)
+            v->has_invariant_outputs = true;
+      }
    visit_exec_list(shader->ir, v);
 
 #if 0
