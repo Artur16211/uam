@@ -4638,6 +4638,173 @@ schedBarrierRoom(const std::vector<int> &pending, const std::vector<Instruction 
    return pending.size() < 6;
 }
 
+// uam: register allocation reuses one predicate register for consecutive conditions (P0 written, used, written
+// again...), which chains them: no comparison can be scheduled before the uses of the previous one, and each waits
+// for the full predicate latency. Within a block, a predicate value that is fully overwritten later in the same block
+// (so it does not live past it) moves to a predicate register the function never uses, with its uses, letting the
+// post-RA scheduler overlap the comparisons.
+class PostRaPredicateRename : public Pass
+{
+private:
+   virtual bool visit(Function *);
+};
+
+static int
+predId(const Value *v)
+{
+   if (!v || v->reg.file != FILE_PREDICATE)
+      return -1;
+   const int id = v->reg.data.id;
+   return id >= 0 && id < 7 ? id : -1;
+}
+
+bool
+PostRaPredicateRename::visit(Function *fn)
+{
+   if (getenv("UAM_NO_PRED_RENAME"))
+      return true;
+   bool used[7] = {};
+   // every block of the function, also those a redirected branch reaches without a CFG edge
+   for (ArrayList::Iterator bi = fn->allBBlocks.iterator(); !bi.end(); bi.next()) {
+      BasicBlock *bb = reinterpret_cast<BasicBlock *>(bi.get());
+      for (Instruction *i = bb->getFirst(); i; i = i->next) {
+         if (i->op == OP_CALL)
+            return true;
+         for (int s = 0; i->srcExists(s); ++s) {
+            const int id = predId(i->src(s).rep());
+            if (id >= 0)
+               used[id] = true;
+            else if (i->src(s).getFile() == FILE_PREDICATE)
+               return true; // unexpected predicate id
+         }
+         for (int d = 0; i->defExists(d); ++d) {
+            const int id = predId(i->def(d).rep());
+            if (id >= 0)
+               used[id] = true;
+            else if (i->def(d).getFile() == FILE_PREDICATE)
+               return true;
+         }
+      }
+   }
+   std::vector<int> freeIds;
+   for (int p = 0; p < 7; ++p)
+      if (!used[p])
+         freeIds.push_back(p);
+   if (freeIds.empty())
+      return true;
+
+   struct Range { Instruction *def; int d; int start, end; std::vector<std::pair<Instruction *, int> > uses; bool ok; };
+   for (IteratorRef it = fn->cfg.iteratorDFS(); !it->end(); it->next()) {
+      BasicBlock *bb = BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get()));
+      std::vector<Range> done;
+      Range open[7];
+      bool isOpen[7] = {};
+      int pos = 0;
+      for (Instruction *i = bb->getEntry(); i; i = i->next, ++pos) {
+         for (int s = 0; i->srcExists(s); ++s) {
+            const int id = predId(i->src(s).rep());
+            if (id >= 0 && isOpen[id])
+               open[id].uses.push_back(std::make_pair(i, s));
+         }
+         // a branch or any other flow instruction inside the block (blocks merged after flattening) may lead to code
+         // that reads the predicate as it is now: nothing open may move
+         if (i->asFlow() || i->op == OP_EXIT || i->op == OP_DISCARD || i->join)
+            for (int p = 0; p < 7; ++p)
+               if (isOpen[p])
+                  open[p].ok = false;
+         for (int d = 0; i->defExists(d); ++d) {
+            const int id = predId(i->def(d).rep());
+            if (id < 0)
+               continue;
+            const bool full = !i->getPredicate();
+            if (isOpen[id]) {
+               if (full) {
+                  open[id].end = pos;
+                  if (open[id].ok)
+                     done.push_back(open[id]);
+               }
+            }
+            Range r;
+            r.def = i;
+            r.d = d;
+            r.start = pos;
+            r.end = -1;
+            // a predicated write keeps the old value where it does not execute: neither part can move
+            r.ok = full && !i->asFlow() && !i->fixed;
+            if (!full && isOpen[id])
+               open[id].ok = false;
+            open[id] = r;
+            isOpen[id] = true;
+         }
+      }
+      // debug: the instruction that defines the predicate each instruction reads, before and after renaming
+      std::vector<const Instruction *> reachBefore;
+      const bool check = getenv("UAM_VERIFY_PRED_RENAME") != NULL;
+      auto reaching = [&](std::vector<const Instruction *> &out) {
+         const Instruction *last[7] = {};
+         bool seen[7] = {};
+         for (Instruction *i = bb->getEntry(); i; i = i->next) {
+            for (int s = 0; i->srcExists(s); ++s) {
+               const int id = predId(i->src(s).rep());
+               if (id >= 0)
+                  out.push_back(seen[id] ? last[id] : NULL);
+            }
+            for (int d = 0; i->defExists(d); ++d) {
+               const int id = predId(i->def(d).rep());
+               if (id >= 0) {
+                  seen[id] = true;
+                  last[id] = i;
+               }
+            }
+         }
+         for (int p = 0; p < 7; ++p)
+            out.push_back(last[p]); // what the block leaves in each register
+      };
+      if (check)
+         reaching(reachBefore);
+
+      // give the ranges free registers, keeping ranges on the same register apart
+      int busyUntil[7];
+      for (int p = 0; p < 7; ++p)
+         busyUntil[p] = -1;
+      size_t rr = 0;
+      for (Range &r : done) {
+         int pick = -1;
+         for (size_t k = 0; k < freeIds.size(); ++k) {
+            const int p = freeIds[(rr + k) % freeIds.size()];
+            if (busyUntil[p] < r.start) {
+               pick = p;
+               rr += k + 1;
+               break;
+            }
+         }
+         if (pick < 0)
+            continue;
+         busyUntil[pick] = r.end;
+         LValue *v = new_LValue(fn, FILE_PREDICATE);
+         v->reg.size = 1;
+         v->reg.data.id = pick;
+         r.def->setDef(r.d, v);
+         for (auto &u : r.uses)
+            u.first->setSrc(u.second, v);
+      }
+      if (check) {
+         std::vector<const Instruction *> after;
+         reaching(after);
+         // registers that were free may now hold renamed values at the end: only compare the original ones
+         bool bad = after.size() != reachBefore.size();
+         for (size_t k = 0; !bad && k + 7 < after.size(); ++k)
+            bad = after[k] != reachBefore[k];
+         for (int p = 0; p < 7 && !bad; ++p)
+            if (used[p])
+               bad = after[after.size() - 7 + p] != reachBefore[reachBefore.size() - 7 + p];
+         if (bad)
+            fprintf(stderr, "PRED RENAME MISMATCH bb %i\n", bb->getId());
+      }
+   }
+   return true;
+}
+
 // uam: a list scheduler run after register allocation. Within each run of a basic block between instructions that
 // must stay in place (fixed, flow, join), instructions are reordered so that a result is used as late as the
 // dependencies allow: the instruction picked at each cycle is the ready one with the longest latency-weighted path
@@ -5605,6 +5772,7 @@ Program::optimizePostRA(int level)
    RUN_PASS(2, PostRaPredicateTarget, run);
    RUN_PASS(2, PostRaMergeChains, run);
    RUN_PASS(2, PostRaRedundantElim, run);
+   RUN_PASS(2, PostRaPredicateRename, run);
    RUN_PASS(2, PostRaScheduler, run);
    RUN_PASS(2, PostRADualIssue, run);
 
