@@ -1271,6 +1271,7 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
 
    prog->optimizeSSA(info->optLevel);
    prog->getTarget()->runLegalizePass(prog, nv50_ir::CG_STAGE_SSA);
+   if (getenv("UAM_PRINT_PASSES")) { INFO("--- after legalize SSA\n"); prog->print(); }
 
    if (prog->dbgFlags & NV50_IR_DEBUG_BASIC)
       prog->print();
@@ -1279,7 +1280,9 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
       ret = -4;
       goto out;
    }
+   if (getenv("UAM_PRINT_PASSES")) { INFO("--- after register allocation\n"); prog->print(); }
    prog->getTarget()->runLegalizePass(prog, nv50_ir::CG_STAGE_POST_RA);
+   if (getenv("UAM_PRINT_PASSES")) { INFO("--- after legalize post-RA\n"); prog->print(); }
 
    prog->optimizePostRA(info->optLevel);
 

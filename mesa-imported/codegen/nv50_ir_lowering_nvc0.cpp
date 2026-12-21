@@ -868,6 +868,16 @@ NVC0LegalizePostRA::visit(BasicBlock *bb)
    // remove pseudo operations and non-fixed no-ops, split 64 bit operations
    for (i = bb->getFirst(); i; i = next) {
       next = i->next;
+      // uam: a register result nobody reads got no register; when another result of the instruction is used (LOP
+      // with a predicate output, SHFL's predicate), it writes RZ instead
+      if (i->defExists(1) && i->getDef(0)->reg.file == FILE_GPR && i->def(0).rep()->reg.data.id < 0) {
+         bool used = false;
+         for (int d = 1; i->defExists(d); ++d)
+            if (i->def(d).rep()->reg.data.id >= 0)
+               used = true;
+         if (used)
+            i->setDef(0, rZero);
+      }
       if (i->op == OP_EMIT || i->op == OP_RESTART) {
          if (!i->getDef(0)->refCount())
             i->setDef(0, NULL);

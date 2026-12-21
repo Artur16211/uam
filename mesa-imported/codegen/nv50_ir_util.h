@@ -40,7 +40,8 @@
 // library patch 3: errors reach the log callback in release builds too (debug_printf is DEBUG-only)
 #define ERROR(args...) _debug_printf("ERROR: " args)
 #define WARN(args...) debug_printf("WARNING: " args)
-#define INFO(args...) debug_printf(args)
+// uam: debug_printf is empty in release builds; UAM_PRINT_PASSES=1 sends the IR dumps to stderr
+#define INFO(args...) do { if (getenv("UAM_PRINT_PASSES")) fprintf(stderr, args); else debug_printf(args); } while (0)
 
 #define INFO_DBG(m, f, args...)          \
    do {                                  \

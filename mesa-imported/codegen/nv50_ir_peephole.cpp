@@ -46,9 +46,10 @@ Instruction::isNop() const
       return true;
 
    if (defExists(0) && def(0).rep()->reg.data.id < 0) {
+      // uam: only a no-op when no result got a register (a used predicate output keeps the instruction)
       for (int d = 1; defExists(d); ++d)
          if (def(d).rep()->reg.data.id >= 0)
-            WARN("part of vector result is unused !\n");
+            return false;
       return true;
    }
 
@@ -5268,6 +5269,36 @@ PredicateCSE::visit(Function *fn)
       Instruction *j = sets[b];
       if (!j)
          continue;
+      // a zero test of a logic result whose LOP already writes that test (BoolNotFold) reuses its predicate
+      if (!isFloatType(j->sType) && typeSizeof(j->sType) == 4 && !j->srcExists(2) && !j->src(0).mod &&
+          !j->src(1).mod) {
+         const CondCode cc = j->asCmp()->getCondition();
+         const bool ne = cc == CC_NE || cc == CC_NEU, eq = cc == CC_EQ || cc == CC_EQU;
+         ImmediateValue imm;
+         int s = -1;
+         if (j->src(1).getImmediate(imm) && imm.reg.data.u32 == 0)
+            s = 0;
+         else if (j->src(0).getImmediate(imm) && imm.reg.data.u32 == 0)
+            s = 1;
+         Instruction *d = s >= 0 && (ne || eq) ? j->getSrc(s)->getUniqueInsn() : NULL;
+         if (d && (d->op == OP_AND || d->op == OP_OR || d->op == OP_XOR) && d->defExists(1) &&
+             d->getDef(1)->reg.file == FILE_PREDICATE &&
+             d->subOp == (ne ? NV50_IR_SUBOP_LOP_PRED_NZ : NV50_IR_SUBOP_LOP_PRED_Z)) {
+            bool before = false;
+            if (d->bb == j->bb) {
+               for (Instruction *k = d->next; k; k = k->next)
+                  if (k == j) { before = true; break; }
+            } else {
+               before = j->bb->dominatedBy(d->bb);
+            }
+            if (before) {
+               j->def(0).replace(d->getDef(1), false);
+               delete_Instruction(prog, j);
+               sets[b] = NULL;
+               continue;
+            }
+         }
+      }
       for (size_t a = 0; a < sets.size(); ++a) {
          Instruction *i = sets[a];
          if (!i || i == j || !samePredicateSet(i, j))
@@ -5948,6 +5979,10 @@ PostRADualIssue::visit(BasicBlock *bb)
       n pass;                                   \
       if (!pass.f(this))                        \
          return false;                          \
+      if (getenv("UAM_PRINT_PASSES")) {         \
+         INFO("--- after %s\n", #n);           \
+         print();                               \
+      }                                         \
    }
 
 bool
