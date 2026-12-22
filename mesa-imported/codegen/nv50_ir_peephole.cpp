@@ -5298,7 +5298,7 @@ BoolNotFold::visit(BasicBlock *bb)
    }
 
    // A test of a logic result, SET ne/eq (a & b), 0 into a predicate (bit tests of flags, mostly), costs a second
-   // instruction and its latency: LOP writes the predicate itself (LOP.NZ / LOP.Z, as NVIDIA's compiler does). The
+   // instruction and its latency: LOP writes the predicate itself (LOP.NZ, as the reference compiler does). The
    // register result stays, for any other reader. Only within a block, so the predicate does not live longer.
    if (!getenv("UAM_NO_LOP_PREDICATE")) {
       for (Instruction *i = bb->getEntry(); i; i = i->next) {
@@ -5306,9 +5306,11 @@ BoolNotFold::visit(BasicBlock *bb)
              !i->defExists(0) || i->defExists(1) || i->getDef(0)->reg.file != FILE_PREDICATE || i->srcExists(2) ||
              i->src(0).mod || i->src(1).mod)
             continue;
+         // only the nonzero test: the reference compiler never sets the zero one (predicate field value 2), and a
+         // branch on it went wrong on hardware in some pixels, differently on each run
          const CondCode cc = i->asCmp()->getCondition();
          const bool ne = cc == CC_NE || cc == CC_NEU;
-         if (!ne && cc != CC_EQ && cc != CC_EQU)
+         if (!ne)
             continue;
          ImmediateValue imm;
          int s;
@@ -5341,7 +5343,7 @@ BoolNotFold::visit(BasicBlock *bb)
          Value *p = new_LValue(func, FILE_PREDICATE);
          p->reg.size = 1;
          d->setDef(1, p);
-         d->subOp = ne ? NV50_IR_SUBOP_LOP_PRED_NZ : NV50_IR_SUBOP_LOP_PRED_Z;
+         d->subOp = NV50_IR_SUBOP_LOP_PRED_NZ;
          i->def(0).replace(p, false); // i is left dead for DeadCodeElim
       }
    }
