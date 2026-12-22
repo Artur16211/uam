@@ -1246,7 +1246,22 @@ GCRA::buildRIG(ArrayList& insns)
 void
 GCRA::calculateSpillWeights()
 {
-   for (unsigned int i = 0; i < nodeCount; ++i) {
+   // uam: the nodes that need no spilling are coloured in the order their live ranges start (the select phase pops
+   // them from a stack: the list is filled latest first). In straight-line code that order uses no more registers
+   // than are live at once; the value id order follows the code before scheduling.
+   static const bool idOrder = getenv("UAM_RA_ID_ORDER") != NULL;
+   std::vector<unsigned int> order(nodeCount);
+   for (unsigned int i = 0; i < nodeCount; ++i)
+      order[i] = i;
+   if (!idOrder)
+      std::stable_sort(order.begin(), order.end(), [this](unsigned int a, unsigned int b) {
+         const bool ea = nodes[a].livei.isEmpty(), eb = nodes[b].livei.isEmpty();
+         if (ea || eb)
+            return !ea && eb;
+         return nodes[a].livei.begin() < nodes[b].livei.begin();
+      });
+   for (unsigned int oi = 0; oi < nodeCount; ++oi) {
+      const unsigned int i = order[oi];
       RIG_Node *const n = &nodes[i];
       if (!nodes[i].colors || nodes[i].livei.isEmpty())
          continue;
