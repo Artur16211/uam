@@ -372,7 +372,22 @@ bool DekoCompiler::CompileGlslUnguarded(const char* glsl)
 		getenv("UAM_PRERA_ALWAYS");
 	m_info.preRaSched = true;
 	m_info.preRaBudget = getenv("UAM_PRERA_NO_BUDGET") ? 0 : 64;
+	nv50_ir_prera_reduced = false;
 	int ret = nv50_ir_generate_code(&m_info);
+	// A run whose order needed far more than the budget was reordered for register pressure, giving up latency: that
+	// build is kept only if it keeps at least 1.3 times as many warps resident as the build that keeps the order
+	// (measured on hardware: below that the lost latency costs more than the warps give).
+	if (ret >= 0 && nv50_ir_prera_reduced)
+	{
+		const nv50_ir_prog_info reduced = m_info;
+		m_info = base;
+		m_info.preRaSched = true;
+		m_info.preRaBudget = reduced.preRaBudget;
+		m_info.preRaNoReduce = true;
+		int retk = nv50_ir_generate_code(&m_info);
+		if (retk < 0 || ResidentWarps(reduced.bin.maxGPR + 1) * 10 >= ResidentWarps(m_info.bin.maxGPR + 1) * 13)
+			m_info = reduced;
+	}
 	if (ret >= 0 && !keepScheduled && m_info.bin.maxGPR + 1 > 32)
 	{
 		const nv50_ir_prog_info budgeted = m_info;

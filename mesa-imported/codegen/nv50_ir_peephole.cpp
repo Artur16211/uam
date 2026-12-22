@@ -20,6 +20,9 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include <ctime>
+#include <unordered_map>
+#include <algorithm>
 #include "codegen/nv50_ir.h"
 #include <map>
 #include <vector>
@@ -30,6 +33,8 @@
 extern "C" {
 #include "util/u_math.h"
 }
+
+thread_local bool nv50_ir_prera_reduced;
 
 namespace nv50_ir {
 
@@ -5872,21 +5877,77 @@ void
 PreRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Instruction *before)
 {
    const int n = insns.size();
-   static const int maxRun = getenv("UAM_PRERA_MAX_RUN") ? atoi(getenv("UAM_PRERA_MAX_RUN")) : 2000;
+   static const int maxRun = getenv("UAM_PRERA_MAX_RUN") ? atoi(getenv("UAM_PRERA_MAX_RUN")) : 8000;
    if (n < 3 || n > maxRun)
       return;
    const Target *targ = prog->getTarget();
+   const clock_t tdbg0 = clock();
    std::vector<std::vector<std::pair<int, int> > > succ(n);
    std::vector<int> npred(n, 0);
-   for (int i = 0; i < n; ++i)
-      for (int j = i + 1; j < n; ++j) {
-         Instruction *a = insns[i], *b = insns[j];
-         const bool raw = preRaReads(a, b);
-         if (!raw && !preRaReads(b, a) && !preRaWritesSame(a, b) && !isMemoryOrdered(a, b))
+   {
+      // uam: dependencies in linear time: the same value through its last writer and the readers since, and pairwise
+      // only between the few instructions that touch memory or registers already bound (whose values can overlap
+      // without being the same value)
+      std::vector<std::pair<int, int> > pairs;
+      std::unordered_map<const Value *, std::pair<int, std::vector<int> > > track;
+      std::vector<int> special;
+      for (int j = 0; j < n; ++j) {
+         Instruction *b = insns[j];
+         bool isSpecial = getMemoryOrderClass(b) != MEMORY_NONE;
+         for (int s = 0; b->srcExists(s); ++s) {
+            for (int k = -1; k < 2; ++k) {
+               const Value *v = k < 0 ? b->getSrc(s) : b->src(s).isIndirect(k) ? b->getIndirect(s, k) : NULL;
+               if (!v)
+                  continue;
+               if (v->reg.data.id >= 0 && !v->asImm() && !v->asSym())
+                  isSpecial = true;
+               std::unordered_map<const Value *, std::pair<int, std::vector<int> > >::iterator t = track.find(v);
+               if (t == track.end())
+                  t = track.insert(std::make_pair(v, std::make_pair(-1, std::vector<int>()))).first;
+               if (t->second.first >= 0)
+                  pairs.push_back(std::make_pair(t->second.first, j));
+               t->second.second.push_back(j);
+            }
+         }
+         for (int d = 0; b->defExists(d); ++d) {
+            const Value *v = b->getDef(d);
+            if (v->reg.data.id >= 0)
+               isSpecial = true;
+            std::unordered_map<const Value *, std::pair<int, std::vector<int> > >::iterator ti = track.find(v);
+            if (ti == track.end())
+               ti = track.insert(std::make_pair(v, std::make_pair(-1, std::vector<int>()))).first;
+            std::pair<int, std::vector<int> > &t = ti->second;
+            {
+               if (t.first >= 0)
+                  pairs.push_back(std::make_pair(t.first, j));
+               for (size_t r = 0; r < t.second.size(); ++r)
+                  if (t.second[r] != j)
+                     pairs.push_back(std::make_pair(t.second[r], j));
+            }
+            t.first = j;
+            t.second.clear();
+         }
+         if (isSpecial) {
+            for (size_t k = 0; k < special.size(); ++k) {
+               Instruction *a = insns[special[k]];
+               if (preRaReads(a, b) || preRaReads(b, a) || preRaWritesSame(a, b) || isMemoryOrdered(a, b))
+                  pairs.push_back(std::make_pair(special[k], j));
+            }
+            special.push_back(j);
+         }
+      }
+      std::sort(pairs.begin(), pairs.end());
+      pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+      for (size_t k = 0; k < pairs.size(); ++k) {
+         const int i = pairs[k].first, j = pairs[k].second;
+         if (i >= j)
             continue;
-         succ[i].push_back(std::make_pair(j, raw ? schedResultLatency(targ, a) : 1));
+         const bool raw = preRaReads(insns[i], insns[j]);
+         succ[i].push_back(std::make_pair(j, raw ? schedResultLatency(targ, insns[i]) : 1));
          ++npred[j];
       }
+   }
+   const clock_t tdbg1 = clock();
    std::vector<int> prio(n, 0);
    for (int i = n - 1; i >= 0; --i) {
       int p = 1;
@@ -5966,6 +6027,100 @@ PreRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Inst
    }
    rem = left;
    live = live0;
+   // uam: an order that needs more than the budget (code decompiled in another compiler's machine order can keep
+   // hundreds of values live) is scheduled down to the budget: past it, the scheduler picks what frees registers
+   static const int reduceTo = getenv("UAM_PRERA_REDUCE_TO") ? atoi(getenv("UAM_PRERA_REDUCE_TO")) : 0;
+   const int target = reduceTo ? reduceTo : prog->driver->preRaBudget;
+   bool reduce = prog->driver->preRaBudget && limit > target && !prog->driver->preRaNoReduce &&
+                 !getenv("UAM_PRERA_NO_REDUCE");
+   std::vector<int> order;
+   if (reduce) {
+    int bestPeak = INT_MAX;
+    for (int variant = 0; variant < 2; ++variant) {
+      // bottom-up: from the end of the run, an instruction can be placed once everything that depends on it is;
+      // placing it ends its results' lives and starts its sources'. While the live values fit the budget the
+      // original order is kept (the latest instruction left); past it, the one adding the fewest live values.
+      std::vector<int> left(n);
+      std::unordered_map<const Value *, bool> isLive;
+      int liveNow = 0;
+      for (std::set<const Value *>::const_iterator v = liveOut.begin(); v != liveOut.end(); ++v)
+         isLive[*v] = true, liveNow += preRaUnits(*v);
+      std::vector<int> avail, stamp(n, 0);
+      int clockNow = 0;
+      for (int i = 0; i < n; ++i) {
+         left[i] = succ[i].size();
+         if (!left[i])
+            avail.push_back(i);
+      }
+      std::vector<std::vector<int> > pred(n);
+      for (int i = 0; i < n; ++i)
+         for (size_t k = 0; k < succ[i].size(); ++k)
+            pred[succ[i][k].first].push_back(i);
+      std::vector<int> rev;
+      int peak = liveNow;
+      while (!avail.empty()) {
+         int best = -1, bestDelta = 0;
+         for (size_t k = 0; k < avail.size(); ++k) {
+            const Instruction *in = insns[avail[k]];
+            int d = 0;
+            for (int c = 0; in->defExists(c); ++c)
+               if (isLive.count(in->getDef(c)) && isLive[in->getDef(c)])
+                  d -= preRaUnits(in->getDef(c));
+            for (int s2 = 0; in->srcExists(s2); ++s2) {
+               const Value *v = in->getSrc(s2);
+               if (!preRaUnits(v) || (isLive.count(v) && isLive[v]))
+                  continue;
+               bool dup = false;
+               for (int t = 0; t < s2; ++t)
+                  dup |= in->getSrc(t) == v;
+               if (!dup)
+                  d += preRaUnits(v);
+            }
+            bool take;
+            if (best < 0)
+               take = true;
+            else if (liveNow + bestDelta <= target && liveNow + d <= target)
+               take = avail[k] > best;
+            else
+               // depth first: of equal cost, the one that became placeable last (finishes one subtree before the
+               // next starts)
+               take = d < bestDelta || (d == bestDelta && (variant ? (stamp[avail[k]] > stamp[best] ||
+                                                                      (stamp[avail[k]] == stamp[best] && avail[k] > best))
+                                                           : avail[k] > best));
+            if (take)
+               best = avail[k], bestDelta = d;
+         }
+         const Instruction *in = insns[best];
+         for (int c = 0; in->defExists(c); ++c)
+            if (isLive.count(in->getDef(c)) && isLive[in->getDef(c)])
+               isLive[in->getDef(c)] = false, liveNow -= preRaUnits(in->getDef(c));
+         for (int s2 = 0; in->srcExists(s2); ++s2) {
+            const Value *v = in->getSrc(s2);
+            if (preRaUnits(v) && !(isLive.count(v) && isLive[v]))
+               isLive[v] = true, liveNow += preRaUnits(v);
+         }
+         avail.erase(std::find(avail.begin(), avail.end(), best));
+         rev.push_back(best);
+         peak = MAX2(peak, liveNow);
+         for (size_t k = 0; k < pred[best].size(); ++k)
+            if (!--left[pred[best][k]])
+               avail.push_back(pred[best][k]), stamp[pred[best][k]] = ++clockNow;
+      }
+      assert((int)rev.size() == n);
+      if (peak < bestPeak) {
+         bestPeak = peak;
+         order.assign(rev.rbegin(), rev.rend());
+      }
+    }
+    // the bottom-up order gives up latency (a texture result read right after the fetch): only worth it when it
+    // needs far fewer registers than the original order (a quarter less at least), else the usual order is used
+    if (bestPeak * 4 > limit * 3) {
+       reduce = false;
+       order.clear();
+    } else {
+       nv50_ir_prera_reduced = true;
+    }
+   }
    limit = MAX2(limit, (int)prog->driver->preRaBudget);
 
    // the hardware tracks variable-latency results with 6 dependency barriers: more such results pending at once share
@@ -5979,15 +6134,19 @@ PreRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Inst
                usesBar[i] = true;
    std::vector<int> pending;
 
-   std::vector<int> ready(n, 0), order;
+   std::vector<int> ready(n, 0);
    std::vector<bool> done(n, false);
+   // the instructions whose predecessors have all issued, in original order
+   std::vector<int> avail;
+   for (int i = 0; i < n; ++i)
+      if (!npred[i])
+         avail.push_back(i);
    int cycle = 0;
-   for (int step = 0; step < n; ++step) {
+   for (int step = 0; step < (reduce ? 0 : n); ++step) {
       int best = -1, bestDelta = 0;
       bool bestFits = false;
-      for (int i = 0; i < n; ++i) {
-         if (done[i] || npred[i])
-            continue;
+      for (size_t a = 0; a < avail.size(); ++a) {
+         const int i = avail[a];
          const int d = Delta::of(insns[i], rem, liveOut);
          const bool fits = live + d <= limit && (!usesBar[i] || schedBarrierRoom(pending, insns, i));
          if (best < 0) {
@@ -6012,6 +6171,7 @@ PreRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Inst
             best = i, bestDelta = d, bestFits = fits;
       }
       assert(best >= 0);
+      avail.erase(std::find(avail.begin(), avail.end(), best));
       live += bestDelta;
       Delta::issue(insns[best], rem);
       cycle = MAX2(cycle, ready[best]) + 1;
@@ -6026,10 +6186,14 @@ PreRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Inst
          pending.push_back(best);
       for (size_t k = 0; k < succ[best].size(); ++k) {
          const int j = succ[best][k].first;
-         --npred[j];
+         if (!--npred[j])
+            avail.insert(std::lower_bound(avail.begin(), avail.end(), j), j);
          ready[j] = MAX2(ready[j], cycle - 1 + succ[best][k].second);
       }
    }
+   if (getenv("UAM_PRERA_TIME"))
+      fprintf(stderr, "prera n=%d deps %ld ms total %ld ms\n", n, (long)((tdbg1 - tdbg0) * 1000 / CLOCKS_PER_SEC),
+              (long)((clock() - tdbg0) * 1000 / CLOCKS_PER_SEC));
    bool same = true;
    for (int i = 0; i < n; ++i)
       same = same && order[i] == i;

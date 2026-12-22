@@ -87,6 +87,7 @@ struct nv50_ir_prog_info
    bool omitLineNum; /* only used for printing the prog when dbgFlags is set */
    bool preRaSched; /* uam: schedule before register allocation too */
    uint16_t preRaBudget; /* uam: live 32-bit values the pre-RA order may reach beyond the original order's need */
+   bool preRaNoReduce; /* uam: never reorder to need fewer registers than the original order */
 
    struct {
       int16_t maxGPR;     /* may be -1 if none used */
@@ -228,6 +229,8 @@ extern void nv50_ir_get_target_library(uint32_t chipset,
 
 #ifdef __cplusplus
 }
+/* uam: set when the last nv50_ir_generate_code on this thread reordered a run to need fewer registers */
+extern thread_local bool nv50_ir_prera_reduced;
 #endif
 
 #endif // __NV50_IR_DRIVER_H__
