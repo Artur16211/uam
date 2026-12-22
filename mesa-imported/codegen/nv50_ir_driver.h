@@ -86,6 +86,7 @@ struct nv50_ir_prog_info
    uint8_t dbgFlags;
    bool omitLineNum; /* only used for printing the prog when dbgFlags is set */
    bool preRaSched; /* uam: schedule before register allocation too */
+   uint16_t preRaBudget; /* uam: live 32-bit values the pre-RA order may reach beyond the original order's need */
 
    struct {
       int16_t maxGPR;     /* may be -1 if none used */

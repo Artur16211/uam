@@ -5965,6 +5965,7 @@ PreRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Inst
    }
    rem = left;
    live = live0;
+   limit = MAX2(limit, (int)prog->driver->preRaBudget);
 
    // the hardware tracks variable-latency results with 6 dependency barriers: more such results pending at once share
    // barriers, and a wait on a shared barrier waits for all of them. Keep the pending ones (issued, result not read

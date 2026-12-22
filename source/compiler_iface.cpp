@@ -360,22 +360,39 @@ bool DekoCompiler::CompileGlslUnguarded(const char* glsl)
 	m_info.bin.source = m_tgsi;
 	m_info.bin.smemSize = glsl_program_compute_get_shared_size(m_glsl); // Total size of glsl shared variables. (translation process doesn't actually need this, but for the sake of consistency with nouveau, we keep this value here too)
 	m_info.driverPriv = m_glsl;
-	// Scheduling before register allocation hides more latency but can need more registers. Above 32 registers a
-	// thread, more registers mean fewer warps resident on the SM: then the program is built again without it, and
-	// the build that keeps more warps resident is used.
+	// Scheduling before register allocation hides more latency but can need more registers. The scheduler may use
+	// up to a budget of live values beyond what the original order needs.
+	// - Vertex and other geometry stages run few warps of a batch at once: the scheduled build with a budget of 64
+	//   is always used (measured on hardware: faster than any build that keeps register use low).
+	// - Fragment and compute programs need resident warps to hide memory latency: a scheduled build is kept only if
+	//   it keeps as many warps resident as the build without pre-RA scheduling (above 32 registers a thread, more
+	//   registers mean fewer warps): first with the budget, then without it, then no pre-RA scheduling.
 	const nv50_ir_prog_info base = m_info;
+	const bool keepScheduled = (m_stage != pipeline_stage_fragment && m_stage != pipeline_stage_compute) ||
+		getenv("UAM_PRERA_ALWAYS");
 	m_info.preRaSched = true;
+	m_info.preRaBudget = getenv("UAM_PRERA_NO_BUDGET") ? 0 : 64;
 	int ret = nv50_ir_generate_code(&m_info);
-	if (ret >= 0 && m_info.bin.maxGPR + 1 > 32)
+	if (ret >= 0 && !keepScheduled && m_info.bin.maxGPR + 1 > 32)
 	{
-		const nv50_ir_prog_info scheduled = m_info;
+		const nv50_ir_prog_info budgeted = m_info;
 		m_info = base;
 		m_info.preRaSched = false;
+		m_info.preRaBudget = 0;
 		int ret2 = nv50_ir_generate_code(&m_info);
-		if (ret2 >= 0 && ResidentWarps(scheduled.bin.maxGPR + 1) >= ResidentWarps(m_info.bin.maxGPR + 1))
-			m_info = scheduled;
-		else if (ret2 < 0)
-			m_info = scheduled;
+		const unsigned plainWarps = ret2 >= 0 ? ResidentWarps(m_info.bin.maxGPR + 1) : 0;
+		if (ret2 < 0 || ResidentWarps(budgeted.bin.maxGPR + 1) >= plainWarps)
+			m_info = budgeted;
+		else if (budgeted.preRaBudget)
+		{
+			const nv50_ir_prog_info plain = m_info;
+			m_info = base;
+			m_info.preRaSched = true;
+			m_info.preRaBudget = 0;
+			int ret3 = nv50_ir_generate_code(&m_info);
+			if (ret3 < 0 || ResidentWarps(m_info.bin.maxGPR + 1) < plainWarps)
+				m_info = plain;
+		}
 	}
 	if (ret < 0)
 	{
