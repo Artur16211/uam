@@ -4182,9 +4182,17 @@ void
 SchedDataCalculatorGM107::commitInsn(const Instruction *insn, int cycle)
 {
    const int ready = cycle + targ->getLatency(insn);
+   // uam: a variable-latency instruction always sets a write barrier that its readers wait on (insertBarriers), so
+   // its GPR results need no fixed stall on top of that (the old 15-cycle estimate stalled every reader that
+   // followed closely)
+   static const bool fixedVariable = getenv("UAM_STALL_VARIABLE_LATENCY") != NULL;
+   const bool barrierCovered = !fixedVariable && targ->isBarrierRequired(insn);
 
-   for (int d = 0; insn->defExists(d); ++d)
+   for (int d = 0; insn->defExists(d); ++d) {
+      if (barrierCovered && insn->def(d).getFile() == FILE_GPR)
+         continue;
       recordWr(insn->getDef(d), cycle, ready);
+   }
 
 #ifdef GM107_DEBUG_SCHED_DATA
    score->print(cycle);
