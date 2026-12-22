@@ -6036,7 +6036,9 @@ PreRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Inst
    std::vector<int> order;
    if (reduce) {
     int bestPeak = INT_MAX;
-    for (int variant = 0; variant < 2; ++variant) {
+    bool latencyKept = false;
+    static const bool noLatency = getenv("UAM_PRERA_REDUCE_NO_LATENCY") != NULL;
+    for (int variant = noLatency ? 1 : 2; variant >= 0; --variant) {
       // bottom-up: from the end of the run, an instruction can be placed once everything that depends on it is;
       // placing it ends its results' lives and starts its sources'. While the live values fit the budget the
       // original order is kept (the latest instruction left); past it, the one adding the fewest live values.
@@ -6052,10 +6054,14 @@ PreRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Inst
          if (!left[i])
             avail.push_back(i);
       }
-      std::vector<std::vector<int> > pred(n);
+      std::vector<std::vector<std::pair<int, int> > > pred(n);
       for (int i = 0; i < n; ++i)
          for (size_t k = 0; k < succ[i].size(); ++k)
-            pred[succ[i][k].first].push_back(i);
+            pred[succ[i][k].first].push_back(std::make_pair(i, succ[i][k].second));
+      // variant 2: an instruction is placed no closer above its readers than its result latency, unless the live
+      // values grow past the budget by more than a little
+      std::vector<int> readyAt(n, 0);
+      int bottomCycle = 0;
       std::vector<int> rev;
       int peak = liveNow;
       while (!avail.empty()) {
@@ -6077,8 +6083,14 @@ PreRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Inst
                   d += preRaUnits(v);
             }
             bool take;
+            const bool timely = readyAt[avail[k]] <= bottomCycle;
+            const bool bestTimely = best >= 0 && readyAt[best] <= bottomCycle;
             if (best < 0)
                take = true;
+            else if (variant == 2 && timely != bestTimely && liveNow <= target + 16)
+               take = timely;
+            else if (variant == 2 && !timely && !bestTimely && liveNow <= target + 16)
+               take = readyAt[avail[k]] < readyAt[best] || (readyAt[avail[k]] == readyAt[best] && avail[k] > best);
             else if (liveNow + bestDelta <= target && liveNow + d <= target)
                take = avail[k] > best;
             else
@@ -6102,14 +6114,22 @@ PreRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Inst
          avail.erase(std::find(avail.begin(), avail.end(), best));
          rev.push_back(best);
          peak = MAX2(peak, liveNow);
-         for (size_t k = 0; k < pred[best].size(); ++k)
-            if (!--left[pred[best][k]])
-               avail.push_back(pred[best][k]), stamp[pred[best][k]] = ++clockNow;
+         for (size_t k = 0; k < pred[best].size(); ++k) {
+            const int pi = pred[best][k].first;
+            readyAt[pi] = MAX2(readyAt[pi], bottomCycle + pred[best][k].second);
+            if (!--left[pi])
+               avail.push_back(pi), stamp[pi] = ++clockNow;
+         }
+         ++bottomCycle;
       }
       assert((int)rev.size() == n);
-      if (peak < bestPeak) {
+      // the latency-keeping order is preferred whenever it reaches the reduction; else the lower peak
+      if (latencyKept)
+         continue;
+      if (variant == 2 ? peak * 4 <= limit * 3 : peak < bestPeak) {
          bestPeak = peak;
          order.assign(rev.rbegin(), rev.rend());
+         latencyKept = variant == 2;
       }
     }
     // the bottom-up order gives up latency (a texture result read right after the fetch): only worth it when it
