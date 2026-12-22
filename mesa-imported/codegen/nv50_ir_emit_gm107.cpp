@@ -24,6 +24,7 @@
 
 #include "codegen/nv50_ir_target_gm107.h"
 
+#include <climits>
 #include <cstdlib>
 #include <map>
 #include <set>
@@ -3992,6 +3993,8 @@ private:
    };
 
    bool insertBarriers(BasicBlock *, const BarMasks &in, bool waitAllAtEntry, BarMasks &out);
+   int sharedBarrier(const std::list<LiveBarUse> &, const std::list<LiveBarDef> &, const BarMasks &, bool forRead,
+                     int exclude) const;
 
    bool doesInsnWriteTo(const Instruction *insn, const Value *val) const;
    Instruction *findFirstUse(const Instruction *) const;
@@ -4438,6 +4441,47 @@ SchedDataCalculatorGM107::findFirstDef(const Instruction *bari) const
 //
 // The main idea is to avoid WaR and RaW hazards by emitting read/write
 // dependency barriers using the control codes.
+// uam: all 6 barriers are pending: the new one shares a barrier, and the first wait on that barrier waits for all it
+// counts. A read barrier completes as soon as its instruction has read its sources, a write barrier when its result
+// is written (a texture fetch: hundreds of cycles), so a barrier is shared with ones of the same kind first, never with
+// the other barrier of the same instruction; among those, the one whose first wait comes latest
+// (UAM_BAR_SHARE_FIXED=1: always barrier 5, the old choice).
+int
+SchedDataCalculatorGM107::sharedBarrier(const std::list<LiveBarUse> &uses, const std::list<LiveBarDef> &defs,
+                                        const BarMasks &cur, bool forRead, int exclude) const
+{
+   static const bool fixed = getenv("UAM_BAR_SHARE_FIXED") != NULL;
+   if (fixed)
+      return 5;
+   int first[6];
+   bool hasWr[6] = {}, hasRd[6] = {};
+   for (int b = 0; b < 6; ++b)
+      first[b] = (cur.live & (1 << b)) ? -1 : INT_MAX; // pending from an earlier block: waited on at an unknown point
+   for (std::list<LiveBarUse>::const_iterator it = uses.begin(); it != uses.end(); ++it) {
+      const int b = getWrDepBar(it->insn);
+      if (b < 6)
+         first[b] = MIN2(first[b], it->usei->serial), hasWr[b] = true;
+   }
+   for (std::list<LiveBarDef>::const_iterator it = defs.begin(); it != defs.end(); ++it) {
+      const int b = getRdDepBar(it->insn);
+      if (b < 6)
+         first[b] = MIN2(first[b], it->defi->serial), hasRd[b] = true;
+   }
+   int best = -1;
+   for (int pass = 0; pass < 2 && best < 0; ++pass)
+      for (int b = 0; b < 6; ++b) {
+         if (b == exclude || (cur.live & (1 << b)))
+            continue;
+         if (!pass && (forRead ? hasWr[b] : hasRd[b]))
+            continue;
+         if (best < 0 || first[b] > first[best])
+            best = b;
+      }
+   if (best < 0)
+      best = exclude == 5 ? 4 : 5;
+   return best;
+}
+
 bool
 SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb, const BarMasks &in, bool waitAllAtEntry, BarMasks &out)
 {
@@ -4531,7 +4575,7 @@ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb, const BarMasks &in, boo
          // Allocate and emit a new barrier.
          bar_id = bars.findFreeRange(1);
          if (bar_id == -1)
-            bar_id = 5;
+            bar_id = sharedBarrier(live_uses, live_defs, cur, false, -1);
          bars.set(bar_id);
          emitWrDepBar(insn, bar_id);
          if (usei)
@@ -4550,7 +4594,7 @@ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb, const BarMasks &in, boo
          // Allocate and emit a new barrier.
          bar_id = bars.findFreeRange(1);
          if (bar_id == -1)
-            bar_id = 5;
+            bar_id = sharedBarrier(live_uses, live_defs, cur, true, getWrDepBar(insn));
          bars.set(bar_id);
          emitRdDepBar(insn, bar_id);
          if (defi)
