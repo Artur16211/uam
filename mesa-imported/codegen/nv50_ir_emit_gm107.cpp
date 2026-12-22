@@ -59,6 +59,15 @@ private:
    uint32_t *data;
 
 private:
+   // uam: the registers each operand slot (a, b, c) of the instruction being emitted reads, and those of the one
+   // before it, with where its scheduling word is; the reuse flags are only set here, from the real encoding
+   int slotReg[3];
+   int prevSlotReg[3];
+   uint32_t *prevData = NULL;
+   int prevN = -1;
+   const Instruction *prevInsn = NULL;
+   void setReuse();
+
    inline void emitField(uint32_t *, int, int, uint32_t);
    inline void emitField(int b, int s, uint32_t v) { emitField(code, b, s, v); }
 
@@ -267,6 +276,14 @@ CodeEmitterGM107::emitInsn(uint32_t hi, bool pred)
 void
 CodeEmitterGM107::emitGPR(int pos, const Value *val)
 {
+   const int slot = pos == 0x08 ? 0 : pos == 0x14 ? 1 : pos == 0x27 ? 2 : -1;
+   if (slot >= 0) {
+      bool isSrc = false;
+      for (int s = 0; val && insn->srcExists(s); ++s)
+         if (insn->src(s).rep() == val)
+            isSrc = true;
+      slotReg[slot] = isSrc && !val->inFile(FILE_FLAGS) && val->reg.file == FILE_GPR ? val->reg.data.id : -1;
+   }
    emitField(pos, 8, val && !val->inFile(FILE_FLAGS) ?
              val->reg.data.id : 255);
 }
@@ -3456,8 +3473,9 @@ CodeEmitterGM107::emitInstruction(Instruction *i)
          n++;
       }
 
-      emitField(data, n * 21, 21, insn->sched);
+      emitField(data, n * 21, 21, insn->sched & ~(0xf << 17));
    }
+   slotReg[0] = slotReg[1] = slotReg[2] = -1;
 
    switch (insn->op) {
    case OP_EXIT:
@@ -3794,9 +3812,47 @@ CodeEmitterGM107::emitInstruction(Instruction *i)
       /*XXX*/
    }
 
+   if (writeIssueDelays)
+      setReuse();
+
    code += 2;
    codeSize += 8;
    return ret;
+}
+
+// uam: a reuse flag keeps the value an operand slot (a, b or c) read for the next instruction reading the same
+// register in the same slot. The scheduler only marks the instructions that share a register with the next one:
+// which slot an operand lands in depends on the encoding (a MOV source is slot b, a register next to a constant
+// buffer operand can be slot c), so the flags are set here, once both instructions are encoded. Taking the
+// source index for the slot flagged slots the next instruction never read that way.
+void
+CodeEmitterGM107::setReuse()
+{
+   if (prevInsn && prevData && (prevInsn->sched & (0xf << 17)) && prevInsn->next == insn) {
+      uint32_t bits = 0;
+      for (int k = 0; k < 3; ++k) {
+         const int r = prevSlotReg[k];
+         if (r < 0 || r == 255 || r != slotReg[k])
+            continue;
+         bool defined = false;
+         for (int d = 0; prevInsn->defExists(d); ++d)
+            if (prevInsn->def(d).getFile() == FILE_GPR) {
+               const Value *v = prevInsn->def(d).rep();
+               const int sz = (v->reg.size + 3) / 4;
+               if (r >= v->reg.data.id && r < v->reg.data.id + sz)
+                  defined = true;
+            }
+         if (!defined)
+            bits |= 1 << k;
+      }
+      if (bits)
+         emitField(prevData, prevN * 21 + 17, 4, bits);
+   }
+   prevInsn = insn;
+   prevData = data;
+   prevN = ((codeSize & 0x1f) / 8) - 1;
+   for (int k = 0; k < 3; ++k)
+      prevSlotReg[k] = slotReg[k];
 }
 
 uint32_t
@@ -3911,6 +3967,8 @@ private:
    bool lastDualIssued;
    // the barriers the previous instruction set, while they may not be active yet (it issued 1 cycle before)
    int pendingBars = 0;
+   // instructions since the last one that let the warp scheduler switch warps (see setYield)
+   int sinceYield = 0;
 
    // Dependency barriers still pending across blocks. Register index: GPR 0..254, predicate 256 + id, flags 264.
    // For each barrier: regs that must not be read before waiting (results of a barrier-tracked instruction) and
@@ -3963,6 +4021,7 @@ private:
    void checkRd(const Value *, int, int&) const;
 
    inline void emitYield(Instruction *);
+   void setYield(Instruction *);
    inline void emitStall(Instruction *, uint8_t);
    inline void emitReuse(Instruction *, uint8_t);
    inline void emitWrDepBar(Instruction *, uint8_t);
@@ -4021,6 +4080,30 @@ inline void
 SchedDataCalculatorGM107::emitYield(Instruction *insn)
 {
    insn->sched |= 1 << 4;
+}
+
+// uam: bit 4 set keeps the warp issuing; clear, it lets the warp scheduler switch to another warp. Cleared on every
+// instruction, as before, the warp gave up its turn after each one. The reference compiler clears it on about one
+// instruction in six, never on one that sets a dependency barrier or a reuse flag, and always on a stall of 12 or
+// more: the 13 cycles given to a predicate result are only enough when the warp switches (set there, outputs went
+// wrong on hardware). UAM_YIELD_N=0 restores the old behaviour.
+void
+SchedDataCalculatorGM107::setYield(Instruction *insn)
+{
+   static const int yieldN = getenv("UAM_YIELD_N") ? atoi(getenv("UAM_YIELD_N")) : 6;
+   if (yieldN <= 0 || (insn->sched & (1 << 4)))
+      return; // dual issue already keeps it
+   const bool keep = getWrDepBar(insn) != 7 || getRdDepBar(insn) != 7 || ((insn->sched >> 17) & 0xf);
+   if (getStall(insn) >= 12) {
+      if (!keep)
+         sinceYield = 0;
+      return;
+   }
+   if (!keep && ++sinceYield >= yieldN) {
+      sinceYield = 0;
+      return;
+   }
+   emitYield(insn);
 }
 
 inline void
@@ -4109,7 +4192,11 @@ SchedDataCalculatorGM107::setReuseFlag(Instruction *insn)
    Instruction *next = insn->next;
    BitSet defs(255, 1);
 
-   if (!targ->isReuseSupported(insn))
+   if (!targ->isReuseSupported(insn) || getenv("UAM_NO_REUSE"))
+      return;
+   // uam: only a hint here (bit 17): which slot each operand lands in is known when the instruction is encoded
+   if (!next || !targ->isReuseSupported(next) || insn->predSrc >= 0 || next->predSrc >= 0 ||
+       typeSizeof(next->sType) != 4)
       return;
 
    for (int d = 0; insn->defExists(d); ++d) {
@@ -4129,12 +4216,9 @@ SchedDataCalculatorGM107::setReuseFlag(Instruction *insn)
          continue;
       if (defs.test(src->reg.data.id))
          continue;
-      if (!next->srcExists(s) || next->src(s).getFile() != FILE_GPR)
-         continue;
-      if (src->reg.data.id != next->getSrc(s)->reg.data.id)
-         continue;
-      assert(s < 4);
-      emitReuse(insn, s);
+      for (int t = 0; next->srcExists(t); ++t)
+         if (next->src(t).getFile() == FILE_GPR && src->reg.data.id == next->getSrc(t)->reg.data.id)
+            emitReuse(insn, 0);
    }
 }
 
@@ -5199,10 +5283,7 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
       cycle += getStall(insn);
 
       setReuseFlag(insn);
-
-      // XXX: The yield flag seems to destroy a bunch of things when it is
-      // set on every instruction, need investigation.
-      //emitYield(insn);
+      setYield(insn);
 
 #ifdef GM107_DEBUG_SCHED_DATA
       printSchedInfo(cycle, insn);
@@ -5257,6 +5338,7 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
 
    next = (i >= func->bbCount - 1) ? NULL : func->bbArray[i + 1]->getEntry();
    setDelay(insn, bbDelay, next);
+   setYield(insn);
    cycle += getStall(insn);
 
    score->rebase(cycle); // common base for initializing out blocks' scores
