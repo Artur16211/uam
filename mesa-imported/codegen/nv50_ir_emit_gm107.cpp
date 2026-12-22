@@ -30,6 +30,7 @@
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 //#define GM107_DEBUG_SCHED_DATA
 
@@ -3140,7 +3141,6 @@ CodeEmitterGM107::emitDEPBAR()
    emitField(0x1d, 1, 1); /* le */
    emitField(0x1a, 3, 5);
    emitField(0x14, 6, insn->subOp);
-   emitField(0x00, 6, insn->subOp);
 }
 
 /*******************************************************************************
@@ -3993,6 +3993,12 @@ private:
    };
 
    bool insertBarriers(BasicBlock *, const BarMasks &in, bool waitAllAtEntry, BarMasks &out);
+   // texture fetches complete in issue order: all of them count on barrier 5, and a reader waits with DEPBAR until
+   // no more than the fetches issued after the one it needs are pending
+   static const int TEX_BAR = 5;
+   bool texQueue = true;
+   bool noTexReadCover = false;
+   bool isQueuedTex(const Instruction *) const;
    int sharedBarrier(const std::list<LiveBarUse> &, const std::list<LiveBarDef> &, const BarMasks &, bool forRead,
                      int exclude) const;
 
@@ -4234,6 +4240,9 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
        insn->op == OP_QUADPOP) {
       delay = 0xd;
    } else
+   if (insn->op == OP_TEXBAR) {
+      delay = MAX2(delay, 3);
+   } else
    if (cl == OPCLASS_FLOW || insn->join) {
       delay = 0xd;
    }
@@ -4452,7 +4461,7 @@ SchedDataCalculatorGM107::sharedBarrier(const std::list<LiveBarUse> &uses, const
 {
    static const bool fixed = getenv("UAM_BAR_SHARE_FIXED") != NULL;
    if (fixed)
-      return 5;
+      return texQueue ? (exclude == 4 ? 3 : 4) : 5;
    int first[6];
    bool hasWr[6] = {}, hasRd[6] = {};
    for (int b = 0; b < 6; ++b)
@@ -4470,21 +4479,32 @@ SchedDataCalculatorGM107::sharedBarrier(const std::list<LiveBarUse> &uses, const
    int best = -1;
    for (int pass = 0; pass < 2 && best < 0; ++pass)
       for (int b = 0; b < 6; ++b) {
-         if (b == exclude || (cur.live & (1 << b)))
+         if (b == exclude || (cur.live & (1 << b)) || (texQueue && b == TEX_BAR))
             continue;
          if (!pass && (forRead ? hasWr[b] : hasRd[b]))
             continue;
          if (best < 0 || first[b] > first[best])
             best = b;
       }
-   if (best < 0)
-      best = exclude == 5 ? 4 : 5;
+   if (best < 0) {
+      const int last = texQueue ? TEX_BAR - 1 : 5;
+      best = exclude == last ? last - 1 : last;
+   }
    return best;
+}
+
+bool
+SchedDataCalculatorGM107::isQueuedTex(const Instruction *insn) const
+{
+   return texQueue && isTextureOp(insn->op) && insn->op != OP_TXQ && !insn->getPredicate() && needWrDepBar(insn);
 }
 
 bool
 SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb, const BarMasks &in, bool waitAllAtEntry, BarMasks &out)
 {
+   // fetches of this block still pending on TEX_BAR, oldest first, with the registers each one writes
+   struct PendingTex { uint32_t regs[BarMasks::WORDS]; };
+   std::vector<PendingTex> texq;
    std::list<LiveBarUse> live_uses;
    std::list<LiveBarDef> live_defs;
    Instruction *insn, *next;
@@ -4497,6 +4517,8 @@ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb, const BarMasks &in, boo
    for (int b = 0; b < 6; ++b)
       if (cur.live & (1 << b))
          bars.set(b);
+   if (texQueue)
+      bars.set(TEX_BAR); // never handed out to other instructions
 
    if (waitAllAtEntry && bb->getEntry()) {
       for (int b = 0; b < 6; b++)
@@ -4531,8 +4553,42 @@ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb, const BarMasks &in, boo
          for (int b = 0; b < 6; ++b) {
             if ((wt & (1 << b)) && (cur.live & (1 << b))) {
                cur.drop(b);
-               bars.clr(b);
+               if (b != TEX_BAR || !texQueue)
+                  bars.clr(b);
             }
+         }
+         if (wt & (1 << TEX_BAR))
+            texq.clear();
+      }
+
+      // wait for the newest pending fetch whose results this instruction reads or writes, and every older one
+      if (!texq.empty()) {
+         uint32_t reads[BarMasks::WORDS] = {}, writes[BarMasks::WORDS] = {};
+         insnRegBits(insn, reads, writes);
+         // EXIT itself waits for the fetches that write the outputs (the reference compiler relies on it too)
+         const bool all = insn->op == OP_CALL || (insn->op == OP_RET && exitRets.count(insn));
+         int j = all ? (int)texq.size() - 1 : -1;
+         for (int k = (int)texq.size() - 1; k >= 0 && j < 0; --k)
+            for (int w = 0; w < BarMasks::WORDS; ++w)
+               if ((reads[w] | writes[w]) & texq[k].regs[w]) {
+                  j = k;
+                  break;
+               }
+         if (j >= 0) {
+            const int newer = (int)texq.size() - 1 - j;
+            if (newer == 0) {
+               emitWtDepBar(insn, TEX_BAR);
+            } else {
+               Instruction *bar = new_Instruction(bb->getFunction(), OP_TEXBAR, TYPE_NONE);
+               bar->subOp = newer;
+               bar->sched = 0x7e0;
+               bar->encSize = 8;
+               bb->insertBefore(insn, bar);
+            }
+            texq.erase(texq.begin(), texq.begin() + j + 1);
+            // the fetches pending from earlier blocks were issued before these
+            if (cur.live & (1 << TEX_BAR))
+               cur.drop(TEX_BAR);
          }
       }
 
@@ -4565,6 +4621,24 @@ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb, const BarMasks &in, boo
       need_wr_bar = needWrDepBar(insn);
       need_rd_bar = needRdDepBar(insn);
 
+      if (need_wr_bar && isQueuedTex(insn)) {
+         usei = findFirstUse(insn);
+         if (texq.size() >= 32) {
+            // keep the count within what DEPBAR can express
+            Instruction *bar = new_Instruction(bb->getFunction(), OP_TEXBAR, TYPE_NONE);
+            bar->subOp = 31;
+            bar->sched = 0x7e0;
+            bar->encSize = 8;
+            bb->insertBefore(insn, bar);
+            texq.erase(texq.begin(), texq.begin() + (texq.size() - 31));
+         }
+         emitWrDepBar(insn, TEX_BAR);
+         PendingTex t;
+         uint32_t reads[BarMasks::WORDS] = {};
+         memset(t.regs, 0, sizeof(t.regs));
+         insnRegBits(insn, reads, t.regs);
+         texq.push_back(t);
+      } else
       if (need_wr_bar) {
          // When the instruction requires to emit a write dependency barrier
          // (all which write something at a variable latency), find the next
@@ -4590,6 +4664,18 @@ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb, const BarMasks &in, boo
 
          if (usei && defi && usei->serial <= defi->serial)
             continue;
+         // a queued fetch has read its sources once it or any later fetch of the block has completed
+         if (defi && isQueuedTex(insn) && !noTexReadCover) {
+            bool covered = false;
+            for (Instruction *t = insn->next; t && t != defi && !covered; t = t->next) {
+               if (!isQueuedTex(t))
+                  continue;
+               const Instruction *fu = findFirstUse(t);
+               covered = fu && fu->bb == bb && fu->serial <= defi->serial;
+            }
+            if (covered)
+               continue;
+         }
 
          // Allocate and emit a new barrier.
          bar_id = bars.findFreeRange(1);
@@ -4711,6 +4797,8 @@ SchedDataCalculatorGM107::visit(Function *func)
    ArrayList insns;
 
    func->orderInstructions(insns);
+   texQueue = !getenv("UAM_NO_TEX_QUEUE");
+   noTexReadCover = getenv("UAM_NO_TEX_READ_COVER") != NULL;
 
    scoreBoards.resize(func->cfg.getSize());
    for (size_t i = 0; i < scoreBoards.size(); ++i)
@@ -4836,6 +4924,12 @@ SchedDataCalculatorGM107::computeBarrierFlow(Function *func)
             in.clear();
          barIn[i] = in;
 
+         // the DEPBARs of the previous pass (on this target only the texture queue makes them)
+         for (Instruction *insn = bb->getEntry(), *nx; insn; insn = nx) {
+            nx = insn->next;
+            if (insn->op == OP_TEXBAR)
+               delete_Instruction(func->getProgram(), insn); // also unlinks it from the block and the function
+         }
          for (Instruction *insn = bb->getEntry(); insn; insn = insn->next)
             insn->sched = 0x7e0;
          BarMasks out;
@@ -4908,15 +5002,43 @@ SchedDataCalculatorGM107::verifyBarriers(Function *func)
       BarMasks bars = cur.bars;
       std::vector<std::pair<int, int> > stack = cur.stack;
       bool fallthrough = true;
+      // fetches of this block pending on TEX_BAR, oldest first (those of earlier blocks are in bars, all older)
+      // per fetch: registers it writes, then (when it has no read barrier) the registers it reads
+      std::vector<std::vector<uint32_t> > q;
+      auto withQ = [&]() {
+         BarMasks m = bars;
+         for (size_t k = 0; k < q.size(); ++k) {
+            m.live |= 1 << TEX_BAR;
+            for (int w = 0; w < BarMasks::WORDS; ++w) {
+               m.rd[TEX_BAR][w] |= q[k][w];
+               m.wr[TEX_BAR][w] |= q[k][w] | q[k][BarMasks::WORDS + w];
+            }
+         }
+         return m;
+      };
 
       for (Instruction *insn = func->bbArray[cur.block]->getEntry(); insn; insn = insn->next) {
          const int wt = getWtDepBar(insn), wr = getWrDepBar(insn), rd = getRdDepBar(insn);
          for (int b = 0; b < 6; ++b)
             if (wt & (1 << b))
                bars.drop(b);
+         if (wt & (1 << TEX_BAR))
+            q.clear();
+         if (insn->op == OP_TEXBAR && (int)q.size() > insn->subOp) {
+            q.erase(q.begin(), q.begin() + (q.size() - insn->subOp));
+            bars.drop(TEX_BAR);
+         }
          uint32_t reads[BarMasks::WORDS] = {}, writes[BarMasks::WORDS] = {};
          insnRegBits(insn, reads, writes);
          int badBar = -1, badReg = -1;
+         for (size_t k = 0; k < q.size(); ++k)
+            for (int w = 0; w < BarMasks::WORDS; ++w) {
+               const uint32_t m = ((reads[w] | writes[w]) & q[k][w]) | (writes[w] & q[k][BarMasks::WORDS + w]);
+               if (m) {
+                  badBar = TEX_BAR;
+                  badReg = w * 32 + ffs(m) - 1;
+               }
+            }
          for (int b = 0; b < 6; ++b)
             for (int w = 0; w < BarMasks::WORDS; ++w) {
                const uint32_t m = (reads[w] & bars.rd[b][w]) | (writes[w] & bars.wr[b][w]);
@@ -4948,6 +5070,14 @@ SchedDataCalculatorGM107::verifyBarriers(Function *func)
                }
             }
          }
+         if (wr == TEX_BAR && texQueue) {
+            std::vector<uint32_t> e(writes, writes + BarMasks::WORDS);
+            e.resize(2 * BarMasks::WORDS, 0);
+            if (rd >= 6)
+               for (int w = 0; w < BarMasks::WORDS; ++w)
+                  e[BarMasks::WORDS + w] = reads[w];
+            q.push_back(e);
+         } else
          if (wr < 6) {
             bars.live |= 1 << wr;
             for (int w = 0; w < BarMasks::WORDS; ++w) {
@@ -5003,7 +5133,7 @@ SchedDataCalculatorGM107::verifyBarriers(Function *func)
                // leaves the function
             } else {
                std::vector<std::pair<int, int> > s2(stack.begin(), stack.begin() + k + (popKind == 2 ? 1 : 0));
-               push(stack[k].second, s2, bars);
+               push(stack[k].second, s2, withQ());
             }
             if (!pred) {
                fallthrough = false;
@@ -5017,7 +5147,7 @@ SchedDataCalculatorGM107::verifyBarriers(Function *func)
                fprintf(stderr, "BARRIER VERIFY: unresolved branch\n");
                return -1;
             }
-            push(t, stack, bars);
+            push(t, stack, withQ());
             if (!pred) {
                fallthrough = false;
                break;
@@ -5029,7 +5159,7 @@ SchedDataCalculatorGM107::verifyBarriers(Function *func)
          }
       }
       if (fallthrough)
-         push(cur.block + 1, stack, bars);
+         push(cur.block + 1, stack, withQ());
    }
    if (hazards || steps >= 200000)
       fprintf(stderr, "BARRIER VERIFY: %i hazards%s\n", hazards, steps >= 200000 ? " (step limit)" : "");
@@ -5303,6 +5433,19 @@ CodeEmitterGM107::prepareEmission(Function *func)
    if (!getenv("UAM_NO_BRANCH_CLEANUP"))
       cleanupBranches(func);
    sched.run(func, true, true);
+
+   // the barrier calculation may have added DEPBAR instructions
+   uint32_t pos = func->binPos;
+   for (int b = 0; b < func->bbCount; ++b) {
+      BasicBlock *bb = func->bbArray[b];
+      uint32_t size = 0;
+      for (Instruction *insn = bb->getEntry(); insn; insn = insn->next)
+         size += insn->encSize;
+      bb->binPos = pos;
+      bb->binSize = size;
+      pos += size;
+   }
+   func->binSize = pos - func->binPos;
 }
 
 static inline uint32_t sizeToBundlesGM107(uint32_t size)
