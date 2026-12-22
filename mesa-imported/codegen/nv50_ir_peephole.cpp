@@ -5972,6 +5972,178 @@ PostRADualIssue::visit(BasicBlock *bb)
 
 // =============================================================================
 
+// uam: byte moves written with shifts and masks (endianness swaps of decompiled code: v << 24 | (v & 0xff00) << 8 |
+// (v >> 8) & 0xff00 | v >> 24, half-word swaps, byte extractions combined) take a chain of dependent SHL/SHR/LOP. When
+// every byte of an OR/ADD tree's result is a byte of one value or zero, one PRMT (byte permute) computes it.
+class BytePermute : public Pass
+{
+private:
+   virtual bool visit(BasicBlock *);
+   struct Map { Value *base; int8_t b[4]; int ops; bool ok; };
+   Map mapOf(Value *, int depth);
+};
+
+BytePermute::Map
+BytePermute::mapOf(Value *v, int depth)
+{
+   Map m;
+   m.base = NULL;
+   m.ops = 0;
+   m.ok = true;
+   ImmediateValue *imm = v->asImm();
+   Instruction *i = imm ? NULL : v->getUniqueInsn();
+   if (!imm && i && i->op == OP_MOV && i->src(0).getFile() == FILE_IMMEDIATE && !i->src(0).mod && i->predSrc < 0)
+      imm = i->getSrc(0)->asImm();
+   if (imm) {
+      m.ok = imm->reg.data.u32 == 0;
+      for (int k = 0; k < 4; ++k)
+         m.b[k] = -1;
+      return m;
+   }
+   for (int k = 0; k < 4; ++k)
+      m.b[k] = k;
+   m.base = v;
+   if (!i || depth > 8 || i->predSrc >= 0 || i->defExists(1) || typeSizeof(i->dType) != 4 ||
+       isFloatType(i->dType) || i->src(0).mod || (i->srcExists(1) && i->src(1).mod) || (i->srcExists(2) && i->op != OP_PERMT) ||
+       i->subOp || v->reg.file != FILE_GPR)
+      return m;
+   ImmediateValue c;
+   switch (i->op) {
+   case OP_SHL:
+   case OP_SHR: {
+      if (!i->src(1).getImmediate(c) || c.reg.data.u32 >= 32 || (c.reg.data.u32 & 7) ||
+          (i->op == OP_SHR && isSignedType(i->dType)))
+         return m;
+      Map a = mapOf(i->getSrc(0), depth + 1);
+      if (!a.ok)
+         return m;
+      const int n = c.reg.data.u32 / 8;
+      Map r;
+      r.base = a.base;
+      r.ops = a.ops + 1;
+      r.ok = true;
+      for (int k = 0; k < 4; ++k) {
+         const int from = i->op == OP_SHL ? k - n : k + n;
+         r.b[k] = from >= 0 && from < 4 ? a.b[from] : -1;
+      }
+      return r;
+   }
+   case OP_AND: {
+      int s = i->src(1).getImmediate(c) ? 0 : i->src(0).getImmediate(c) ? 1 : -1;
+      if (s < 0)
+         return m;
+      for (int k = 0; k < 4; ++k) {
+         const uint32_t byte = (c.reg.data.u32 >> (8 * k)) & 0xff;
+         if (byte != 0 && byte != 0xff)
+            return m;
+      }
+      Map a = mapOf(i->getSrc(s), depth + 1);
+      if (!a.ok)
+         return m;
+      a.ops++;
+      for (int k = 0; k < 4; ++k)
+         if (!((c.reg.data.u32 >> (8 * k)) & 0xff))
+            a.b[k] = -1;
+      return a;
+   }
+   case OP_EXTBF: {
+      // unsigned field extraction of whole bytes: src1 = width << 8 | offset
+      if (isSignedType(i->dType) || !i->src(1).getImmediate(c))
+         return m;
+      const uint32_t off = c.reg.data.u32 & 0xff, w = (c.reg.data.u32 >> 8) & 0xff;
+      if ((off & 7) || (w & 7) || !w || off + w > 32)
+         return m;
+      Map a = mapOf(i->getSrc(0), depth + 1);
+      if (!a.ok)
+         return m;
+      Map r;
+      r.base = a.base;
+      r.ops = a.ops + 1;
+      r.ok = true;
+      for (int k = 0; k < 4; ++k)
+         r.b[k] = k < (int)(w / 8) ? a.b[k + off / 8] : -1;
+      return r;
+   }
+   case OP_PERMT: {
+      // a permute built here from a smaller part of the same tree
+      ImmediateValue z;
+      if (!i->src(1).getImmediate(c) || !i->src(2).getImmediate(z) || z.reg.data.u32 != 0)
+         return m;
+      Map a = mapOf(i->getSrc(0), depth + 1);
+      if (!a.ok)
+         return m;
+      Map r;
+      r.base = a.base;
+      r.ops = a.ops + 1;
+      r.ok = true;
+      for (int k = 0; k < 4; ++k) {
+         const uint32_t n = (c.reg.data.u32 >> (4 * k)) & 0xf;
+         if (n & 8)
+            return m;
+         r.b[k] = n < 4 ? a.b[n] : -1;
+      }
+      return r;
+   }
+   case OP_OR:
+   case OP_ADD: {
+      if (i->op == OP_ADD && (isFloatType(i->sType) || i->flagsDef >= 0 || i->flagsSrc >= 0 || i->saturate))
+         return m;
+      Map a = mapOf(i->getSrc(0), depth + 1), b = mapOf(i->getSrc(1), depth + 1);
+      if (!a.ok || !b.ok)
+         return m;
+      bool aUsed = false, bUsed = false;
+      for (int k = 0; k < 4; ++k) {
+         aUsed |= a.b[k] >= 0;
+         bUsed |= b.b[k] >= 0;
+      }
+      if (aUsed && bUsed && a.base != b.base)
+         return m;
+      Map r;
+      r.base = aUsed ? a.base : b.base;
+      r.ops = a.ops + b.ops + 1;
+      r.ok = true;
+      // a byte taken from both sides would add or merge bits: only disjoint bytes combine
+      for (int k = 0; k < 4; ++k) {
+         if (a.b[k] >= 0 && b.b[k] >= 0)
+            return m;
+         r.b[k] = a.b[k] >= 0 ? a.b[k] : b.b[k];
+      }
+      return r;
+   }
+   default:
+      return m;
+   }
+}
+
+bool
+BytePermute::visit(BasicBlock *bb)
+{
+   if (getenv("UAM_NO_BYTE_PERMUTE"))
+      return true;
+   BuildUtil bld(func->getProgram());
+   for (Instruction *i = bb->getEntry(); i; i = i->next) {
+      if ((i->op != OP_OR && i->op != OP_ADD) || !i->defExists(0) || i->getDef(0)->reg.file != FILE_GPR)
+         continue;
+      Map r = mapOf(i->getDef(0), 0);
+      if (r.base == i->getDef(0) || !r.base || r.base->reg.file != FILE_GPR || r.ops < 2)
+         continue;
+      uint32_t sel = 0;
+      bool identity = true;
+      for (int k = 0; k < 4; ++k) {
+         sel |= (uint32_t)(r.b[k] >= 0 ? r.b[k] : 4) << (4 * k);
+         identity &= r.b[k] == k;
+      }
+      if (identity)
+         continue;
+      bld.setPosition(i, false);
+      Instruction *p = bld.mkOp3(OP_PERMT, TYPE_U32, i->getDef(0), r.base, bld.mkImm(sel), bld.mkImm(0u));
+      p->subOp = 0;
+      delete_Instruction(prog, i);
+      i = p;
+   }
+   return true;
+}
+
 // uam: an invariant output must be computed the same way by every shader that computes it the same way, so its
 // computation is kept exact (no contraction into MAD/FMA, no reassociation). The GLSL front end marks this per
 // variable, which in code that reuses a few variables for everything (decompiled shaders) makes the whole shader
@@ -6038,6 +6210,7 @@ Program::optimizeSSA(int level)
    RUN_PASS(2, AlgebraicOpt, run);
    RUN_PASS(2, ModifierFolding, run); // before load propagation -> less checks
    RUN_PASS(1, ConstantFolding, foldAll);
+   RUN_PASS(2, BytePermute, run);
    RUN_PASS(0, Split64BitOpPreRA, run);
    RUN_PASS(2, LateAlgebraicOpt, run);
    RUN_PASS(1, LoadPropagation, run);

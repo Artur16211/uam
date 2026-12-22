@@ -174,6 +174,7 @@ private:
    void emitPOPC();
    void emitBFI();
    void emitBFE();
+   void emitPRMT();
    void emitFLO();
 
    void emitLDSTs(int, DataType);
@@ -1740,6 +1741,38 @@ CodeEmitterGM107::emitLOP()
       emitIMMD (0x14, 32, insn->src(1));
    }
 
+   emitGPR  (0x08, insn->src(0));
+   emitGPR  (0x00, insn->def(0));
+}
+
+// uam: PRMT d, a, selector, c: byte k of d is byte (selector nibble k) of {a bytes 0-3, c bytes 4-7}
+void
+CodeEmitterGM107::emitPRMT()
+{
+   switch (insn->src(1).getFile()) {
+   case FILE_GPR:
+      emitInsn(0x5bc00000);
+      emitGPR (0x14, insn->src(1));
+      break;
+   case FILE_MEMORY_CONST:
+      emitInsn(0x4bc00000);
+      emitCBUF(0x22, -1, 0x14, 16, 2, insn->src(1));
+      break;
+   case FILE_IMMEDIATE:
+      emitInsn(0x36c00000);
+      emitIMMD(0x14, 19, insn->src(1));
+      break;
+   default:
+      assert(!"bad src1 file");
+      break;
+   }
+   emitField(0x30, 4, insn->subOp); // mode, 0 = index
+   if (insn->src(2).getFile() == FILE_IMMEDIATE) {
+      assert(insn->getSrc(2)->reg.data.u32 == 0);
+      emitField(0x27, 8, 255);
+   } else {
+      emitGPR(0x27, insn->src(2));
+   }
    emitGPR  (0x08, insn->src(0));
    emitGPR  (0x00, insn->def(0));
 }
@@ -3568,6 +3601,9 @@ CodeEmitterGM107::emitInstruction(Instruction *i)
       break;
    case OP_EXTBF:
       emitBFE();
+      break;
+   case OP_PERMT:
+      emitPRMT();
       break;
    case OP_BFIND:
       emitFLO();

@@ -372,6 +372,7 @@ TargetGM107::getLatency(const Instruction *insn) const
    case OP_VOTE:
    case OP_XOR:
    case OP_XMAD:
+   case OP_PERMT:
       if (insn->dType != TYPE_F64)
          return 6;
       break;
