@@ -305,6 +305,20 @@ private:
    BuildUtil bld;
 };
 
+// uam: the value a chain of plain register copies starts from
+static Value *
+copyRoot(Value *v)
+{
+   for (int n = 0; n < 8; ++n) {
+      Instruction *i = v->getUniqueInsn();
+      if (!i || i->op != OP_MOV || i->src(0).mod || i->predSrc >= 0 || !i->getSrc(0)->asLValue() ||
+          i->getSrc(0)->reg.file != v->reg.file || typeSizeof(i->dType) != 4)
+         return v;
+      v = i->getSrc(0);
+   }
+   return v;
+}
+
 bool
 IndirectPropagation::visit(BasicBlock *bb)
 {
@@ -322,6 +336,48 @@ IndirectPropagation::visit(BasicBlock *bb)
          if (!i->src(s).isIndirect(0))
             continue;
          insn = i->getIndirect(s, 0)->getInsn();
+         if (!insn)
+            continue;
+         // uam: copies of the address, and constant terms of a shifted sum ((a + c) << n = (a << n) + (c << n),
+         // the byte offset of array element index + c), move into the instruction's offset
+         for (int n = 0; n < 6 && insn; ++n) {
+            ImmediateValue sh, c, m;
+            Instruction *si;
+            if (insn->op == OP_MOV && !insn->src(0).mod && insn->predSrc < 0 &&
+                insn->src(0).getFile() == targ->nativeFile(FILE_ADDRESS) && insn->getSrc(0)->asLValue()) {
+               i->setIndirect(s, 0, insn->getSrc(0));
+            } else if (insn->op == OP_SHLADD && insn->predSrc < 0 && !insn->src(0).mod && !insn->src(2).mod &&
+                       !isFloatType(insn->dType) && typeSizeof(insn->dType) == 4 && !insn->subOp &&
+                       insn->src(1).getImmediate(m) && m.reg.data.u32 < 32 && insn->src(2).getImmediate(c) &&
+                       insn->src(0).getFile() == targ->nativeFile(FILE_ADDRESS) &&
+                       targ->insnCanLoadOffset(i, s, i->src(s).get()->reg.data.offset + c.reg.data.s32)) {
+               i->setIndirect(s, 0, bld.mkOp2v(OP_SHL, TYPE_U32, bld.getSSA(), copyRoot(insn->getSrc(0)),
+                                               bld.mkImm(m.reg.data.u32)));
+               i->setSrc(s, cloneShallow(func, i->getSrc(s)));
+               i->src(s).get()->reg.data.offset += c.reg.data.u32;
+            } else if (insn->op == OP_SHL && insn->predSrc < 0 && !insn->src(0).mod && !isFloatType(insn->dType) &&
+                       typeSizeof(insn->dType) == 4 && insn->src(1).getImmediate(sh) && sh.reg.data.u32 < 32 &&
+                       (si = copyRoot(insn->getSrc(0))->getUniqueInsn()) && si->predSrc < 0 && !si->subOp &&
+                       typeSizeof(si->dType) == 4 && !isFloatType(si->dType) && !si->src(0).mod &&
+                       !si->src(1).mod && !si->saturate && si->flagsDef < 0 && si->flagsSrc < 0 &&
+                       ((si->op == OP_SHL && si->src(1).getImmediate(m) && m.reg.data.u32 + sh.reg.data.u32 < 32 &&
+                         (c.reg.data.u32 = 0, true) && si->src(0).getFile() == targ->nativeFile(FILE_ADDRESS)) ||
+                        (si->op == OP_ADD && si->src(1).getImmediate(c) &&
+                         si->src(0).getFile() == targ->nativeFile(FILE_ADDRESS)) ||
+                        (si->op == OP_SHLADD && !si->src(2).mod && si->src(1).getImmediate(m) &&
+                         si->src(2).getImmediate(c) && m.reg.data.u32 + sh.reg.data.u32 < 32)) &&
+                       targ->insnCanLoadOffset(i, s, i->src(s).get()->reg.data.offset +
+                                               (int32_t)(c.reg.data.u32 << sh.reg.data.u32))) {
+               const uint32_t shift = sh.reg.data.u32 + (si->op != OP_ADD ? m.reg.data.u32 : 0);
+               i->setIndirect(s, 0, bld.mkOp2v(OP_SHL, TYPE_U32, bld.getSSA(), copyRoot(si->getSrc(0)),
+                                               bld.mkImm(shift)));
+               i->setSrc(s, cloneShallow(func, i->getSrc(s)));
+               i->src(s).get()->reg.data.offset += c.reg.data.u32 << sh.reg.data.u32;
+            } else {
+               break;
+            }
+            insn = i->getIndirect(s, 0)->getInsn();
+         }
          if (!insn)
             continue;
          if (insn->op == OP_ADD && !isFloatType(insn->dType)) {
@@ -1019,6 +1075,50 @@ ConstantFolding::createMul(DataType ty, Value *def, Value *a, int64_t b, Value *
    return false;
 }
 
+// uam: number of low bits known to be zero in a 32-bit integer value (byte offsets built as index << 4 + 16 * k)
+static int
+knownLowZeroBits(Value *v, int depth)
+{
+   ImmediateValue imm;
+   if (v->reg.file == FILE_IMMEDIATE) {
+      const uint32_t u = v->asImm()->reg.data.u32;
+      return u ? ffs(u) - 1 : 32;
+   }
+   Instruction *i = v->getUniqueInsn();
+   if (!i || depth > 6 || i->predSrc >= 0 || i->defExists(1) || typeSizeof(i->dType) != 4 ||
+       isFloatType(i->dType) || i->subOp || i->src(0).mod || (i->srcExists(1) && i->src(1).mod) ||
+       (i->srcExists(2) && i->src(2).mod) || i->saturate || i->flagsDef >= 0 || i->flagsSrc >= 0)
+      return 0;
+   switch (i->op) {
+   case OP_MOV:
+      if (i->src(0).getImmediate(imm))
+         return knownLowZeroBits(&imm, 0);
+      return i->src(0).getFile() == FILE_GPR ? knownLowZeroBits(i->getSrc(0), depth + 1) : 0;
+   case OP_SHL:
+      if (!i->src(1).getImmediate(imm) || imm.reg.data.u32 >= 32)
+         return 0;
+      return MIN2(32, (int)imm.reg.data.u32 + knownLowZeroBits(i->getSrc(0), depth + 1));
+   case OP_SHLADD:
+      if (!i->src(1).getImmediate(imm) || imm.reg.data.u32 >= 32)
+         return 0;
+      return MIN2(MIN2(32, (int)imm.reg.data.u32 + knownLowZeroBits(i->getSrc(0), depth + 1)),
+                  knownLowZeroBits(i->getSrc(2), depth + 1));
+   case OP_ADD:
+   case OP_SUB:
+   case OP_OR:
+   case OP_XOR:
+      return MIN2(knownLowZeroBits(i->getSrc(0), depth + 1), knownLowZeroBits(i->getSrc(1), depth + 1));
+   case OP_AND:
+      return MAX2(knownLowZeroBits(i->getSrc(0), depth + 1), knownLowZeroBits(i->getSrc(1), depth + 1));
+   case OP_MUL:
+      if (i->subOp)
+         return 0;
+      return MIN2(32, knownLowZeroBits(i->getSrc(0), depth + 1) + knownLowZeroBits(i->getSrc(1), depth + 1));
+   default:
+      return 0;
+   }
+}
+
 bool
 ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
 {
@@ -1378,7 +1478,17 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
             i->src(0).mod = i->src(t).mod;
          }
          i->setSrc(1, NULL);
-      } else if (src->asCmp()) {
+      } else if (i->src(t).mod == Modifier(0) && typeSizeof(i->dType) == 4 && !isFloatType(i->dType) &&
+                 util_is_power_of_two_or_zero(~imm0.reg.data.u32 + 1) &&
+                 util_last_bit(~imm0.reg.data.u32) <= knownLowZeroBits(i->getSrc(t), 0)) {
+         // uam: the mask only clears low bits that are already zero
+         i->op = OP_MOV;
+         i->setSrc(s, NULL);
+         if (t) {
+            i->setSrc(0, i->getSrc(t));
+            i->setSrc(t, NULL);
+         }
+      } else if (src && src->asCmp()) {
          CmpInstruction *cmp = src->asCmp();
          if (!cmp || cmp->op == OP_SLCT || cmp->getDef(0)->refCount() > 1)
             return false;
@@ -1446,9 +1556,15 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
       case OP_SHR:
          if (si->src(1).getImmediate(imm1) && imm0.reg.data.u32 == imm1.reg.data.u32) {
             bld.setPosition(i, false);
-            i->op = OP_AND;
             i->setSrc(0, si->getSrc(0));
-            i->setSrc(1, bld.loadImm(NULL, ~((1 << imm0.reg.data.u32) - 1)));
+            if (knownLowZeroBits(si->getSrc(0), 0) >= (int)imm0.reg.data.u32) {
+               // uam: (x >> n) << n of a value whose low n bits are zero is x
+               i->op = OP_MOV;
+               i->setSrc(1, NULL);
+            } else {
+               i->op = OP_AND;
+               i->setSrc(1, bld.loadImm(NULL, ~((1 << imm0.reg.data.u32) - 1)));
+            }
          }
          break;
       case OP_MUL:
@@ -2938,7 +3054,12 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
    int size = sizeRc + sizeLd;
    int d, j;
 
-   if (!prog->getTarget()->
+   // uam: GM107 indirect constant loads go up to 64 bits (LDC.64) when the address is 8-byte aligned: the low
+   // bits of the register must be known to be zero (direct ones are better left as constant operands)
+   const bool constPair = ld->getSrc(0)->reg.file == FILE_MEMORY_CONST && size == 8 &&
+      prog->getTarget()->getChipset() >= NVISA_GM107_CHIPSET && !rec->rel[1] &&
+      (rec->rel[0] && knownLowZeroBits(const_cast<Value *>(rec->rel[0]), 0) >= 3) && !getenv("UAM_NO_CONST_PAIRS");
+   if (!constPair && !prog->getTarget()->
        isAccessSupported(ld->getSrc(0)->reg.file, typeOfSize(size)))
       return false;
    // no unaligned loads
@@ -6217,6 +6338,7 @@ Program::optimizeSSA(int level)
    RUN_PASS(1, IndirectPropagation, run);
    RUN_PASS(2, BoolNotFold, run);
    RUN_PASS(2, PredicateCSE, run);
+   RUN_PASS(2, LocalCSE, run); // uam: loads whose addresses IndirectPropagation rebuilt share them again
    RUN_PASS(2, MemoryOpt, run);
    RUN_PASS(2, LocalCSE, run);
    RUN_PASS(0, DeadCodeElim, buryAll);
