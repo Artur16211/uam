@@ -5872,7 +5872,8 @@ void
 PreRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Instruction *before)
 {
    const int n = insns.size();
-   if (n < 3 || n > 600)
+   static const int maxRun = getenv("UAM_PRERA_MAX_RUN") ? atoi(getenv("UAM_PRERA_MAX_RUN")) : 2000;
+   if (n < 3 || n > maxRun)
       return;
    const Target *targ = prog->getTarget();
    std::vector<std::vector<std::pair<int, int> > > succ(n);
