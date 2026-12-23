@@ -76,10 +76,37 @@ GM107LegalizeSSA::handleLOAD(Instruction *i)
    i->op = OP_MOV;
 }
 
+// uam: the first source of a comparison is always a register in the encoding (the emitter would write a nonzero
+// immediate's value as a register number; zero becomes RZ after register allocation). Passes after constant
+// folding can still leave one there: the sources swap, with the reversed condition, when the second is a
+// register, otherwise the immediate is loaded.
+void
+GM107LegalizeSSA::handleSETImm(CmpInstruction *i)
+{
+   if (!i->srcExists(1) || i->src(0).getFile() != FILE_IMMEDIATE || typeSizeof(i->sType) != 4 ||
+       i->getSrc(0)->reg.data.u32 == 0)
+      return;
+   if (i->src(1).getFile() == FILE_GPR) {
+      i->swapSources(0, 1);
+      i->setCondition(reverseCondCode(i->getCondition()));
+   } else {
+      bld.setPosition(i, false);
+      Value *r = bld.loadImm(NULL, i->getSrc(0)->reg.data.u32);
+      i->setSrc(0, r);
+   }
+}
+
 bool
 GM107LegalizeSSA::visit(Instruction *i)
 {
    switch (i->op) {
+   case OP_SET:
+   case OP_SET_AND:
+   case OP_SET_OR:
+   case OP_SET_XOR:
+      if (i->asCmp())
+         handleSETImm(i->asCmp());
+      break;
    case OP_PFETCH:
       handlePFETCH(i);
       break;

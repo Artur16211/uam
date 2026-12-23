@@ -1443,6 +1443,11 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
          assert(!isFloatType(si->dType));
          ccZ = reverseCondCode(ccZ);
       }
+      // uam: a SET_AND / OR / XOR result is only taken as it is: inverting its condition does not invert the
+      // predicate it combines with (!(a || p) became !a || p), and always true / false conditions would still
+      // combine with it
+      if (si->op != OP_SET && ccZ != CC_GT && ccZ != CC_NE)
+         return false;
       switch (ccZ) {
       case CC_LT: cc = CC_FL; break; // bool < 0 -- this is never true
       case CC_GE: cc = CC_TR; break; // bool >= 0 -- this is always true
@@ -5159,7 +5164,17 @@ private:
 
    Value *leafZero(Value *v, bool inv, operation combOp, Value *comb)
    {
+      // a constant leaf: true in an AND chain and false in an OR chain leave the chain as it is; otherwise the
+      // constant goes second (0 != c), as a comparison's first source cannot be a nonzero immediate, and constant
+      // folding can still take it
       Value *p = bld->getSSA(1, FILE_PREDICATE);
+      if (ImmediateValue *imm = v->asImm()) {
+         const bool t = (imm->reg.data.u32 != 0) != inv;
+         if (comb && t == (combOp == OP_SET_AND))
+            return comb;
+         bld->mkCmp(comb ? combOp : OP_SET, inv ? CC_EQ : CC_NE, TYPE_U32, p, TYPE_U32, bld->mkImm(0u), v, comb);
+         return p;
+      }
       bld->mkCmp(comb ? combOp : OP_SET, inv ? CC_EQ : CC_NE, TYPE_U32, p, TYPE_U32, v, bld->mkImm(0u), comb);
       return p;
    }

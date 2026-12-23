@@ -23,6 +23,7 @@ private:
 
    void handlePFETCH(Instruction *);
    void handleLOAD(Instruction *);
+   void handleSETImm(CmpInstruction *);
 };
 
 } // namespace nv50_ir

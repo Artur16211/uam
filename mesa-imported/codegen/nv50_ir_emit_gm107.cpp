@@ -276,6 +276,13 @@ CodeEmitterGM107::emitInsn(uint32_t hi, bool pred)
 void
 CodeEmitterGM107::emitGPR(int pos, const Value *val)
 {
+   // uam: UAM_VERIFY_OPERANDS=1 reports a register field given something that is not a register (an immediate or
+   // constant buffer operand would be encoded as the register its value happens to name)
+   static const bool verify = getenv("UAM_VERIFY_OPERANDS") != NULL;
+   if (verify && val && !val->inFile(FILE_FLAGS) && val->reg.file != FILE_GPR) {
+      fprintf(stderr, "uam: OPERAND %d not a register at field 0x%x: ", (int)val->reg.file, pos);
+      insn->print();
+   }
    const int slot = pos == 0x08 ? 0 : pos == 0x14 ? 1 : pos == 0x27 ? 2 : -1;
    if (slot >= 0) {
       bool isSrc = false;
@@ -4350,7 +4357,11 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
    // issuing in the cycle after the previous instruction, must not wait on a barrier that instruction set, or it
    // would not wait at all
    bool barrierNotReady = next && insn->prev && insn->prev->bb == insn->bb && (getWtDepBar(next) & pendingBars);
-   if (lastDualIssued || !next || delay > 1 || barrierNotReady || !targ->canDualIssue(insn, next)) {
+   // uam: the pair issues in this instruction's cycle (the scoreboard counts it there too), so the second one must
+   // have its sources ready now: a delay of 1 let it read a result one cycle early (a predicate 12 cycles after the
+   // comparison that wrote it, which went wrong in some pixels on hardware)
+   static const bool oldPairRule = getenv("UAM_DUAL_ISSUE_DELAY1") != NULL;
+   if (lastDualIssued || !next || delay > (oldPairRule ? 1 : 0) || barrierNotReady || !targ->canDualIssue(insn, next)) {
       delay = CLAMP(delay, GM107_MIN_ISSUE_DELAY, GM107_MAX_ISSUE_DELAY);
       lastDualIssued = false;
    } else {
