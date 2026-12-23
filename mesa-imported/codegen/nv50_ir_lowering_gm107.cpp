@@ -107,6 +107,40 @@ GM107LegalizeSSA::visit(Instruction *i)
       if (i->asCmp())
          handleSETImm(i->asCmp());
       break;
+   case OP_ADD:
+   case OP_SUB:
+   case OP_SHLADD: {
+      // uam: in IADD / ISCADD both negate bits together mean "plus one" (.PO), not -a - b (SUB sets the second
+      // one itself): add the values and negate the sum
+      const int b = i->op == OP_SHLADD ? 2 : 1;
+      if (!isFloatType(i->dType) && typeSizeof(i->dType) == 4 && i->srcExists(b) && !i->saturate &&
+          !i->defExists(1) && i->flagsDef < 0 && i->flagsSrc < 0 &&
+          (i->src(0).mod | Modifier(NV50_IR_MOD_NEG)) == Modifier(NV50_IR_MOD_NEG) &&
+          (i->src(b).mod | Modifier(NV50_IR_MOD_NEG)) == Modifier(NV50_IR_MOD_NEG) &&
+          i->src(0).mod.neg() && (i->src(b).mod.neg() != (i->op == OP_SUB))) {
+         bld.setPosition(i, true);
+         Value *t = bld.getSSA(4, FILE_GPR);
+         Value *d = i->getDef(0);
+         if (i->op == OP_SUB)
+            i->op = OP_ADD;
+         i->src(0).mod = Modifier(0);
+         i->src(b).mod = Modifier(0);
+         i->setDef(0, t);
+         bld.mkOp2(OP_SUB, i->dType, d, bld.mkImm(0u), t);
+      }
+      break;
+   }
+   case OP_CVT:
+      // uam: I2F / F2I cannot saturate (no field): convert, then saturate with F2F
+      if (i->saturate && isFloatType(i->dType) && !isFloatType(i->sType) && typeSizeof(i->dType) == 4) {
+         bld.setPosition(i, true);
+         Value *t = bld.getSSA(4, FILE_GPR);
+         Value *d = i->getDef(0);
+         i->saturate = 0;
+         i->setDef(0, t);
+         bld.mkCvt(OP_CVT, TYPE_F32, d, TYPE_F32, t)->saturate = 1;
+      }
+      break;
    case OP_PFETCH:
       handlePFETCH(i);
       break;

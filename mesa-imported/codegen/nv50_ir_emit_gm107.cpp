@@ -1856,6 +1856,11 @@ CodeEmitterGM107::emitIADD()
          assert(!"bad src1 file");
          break;
       }
+      static const bool verify = getenv("UAM_VERIFY_OPERANDS") != NULL;
+      if (verify && insn->src(0).mod.neg() && (insn->src(1).mod.neg() != (insn->op == OP_SUB))) {
+         fprintf(stderr, "uam: OPERAND both negated (.PO): ");
+         insn->print();
+      }
       emitSAT(0x32);
       emitNEG(0x31, insn->src(0));
       emitNEG(0x30, insn->src(1));
@@ -1983,6 +1988,11 @@ CodeEmitterGM107::emitISCADD()
    default:
       assert(!"bad src1 file");
       break;
+   }
+   static const bool verify = getenv("UAM_VERIFY_OPERANDS") != NULL;
+   if (verify && insn->src(0).mod.neg() && insn->src(2).mod.neg()) {
+      fprintf(stderr, "uam: OPERAND both negated (.PO): ");
+      insn->print();
    }
    emitNEG (0x31, insn->src(0));
    emitNEG (0x30, insn->src(2));

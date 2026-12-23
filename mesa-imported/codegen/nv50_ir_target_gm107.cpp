@@ -80,6 +80,15 @@ TargetGM107::isOpSupported(operation op, DataType ty) const
 // should try to reduce bank conflicts by caching values for the subsequent
 // instructions. Note that the next instructions have to use the same GPR id in
 // the same operand slot.
+// uam: of the conversions, only F2F and I2I have a saturate field: a clamp folded into I2F (or F2I) was dropped
+bool
+TargetGM107::isSatSupported(const Instruction *insn) const
+{
+   if (insn->op == OP_CVT && isFloatType(insn->sType) != isFloatType(insn->dType))
+      return false;
+   return TargetNVC0::isSatSupported(insn);
+}
+
 bool
 TargetGM107::isReuseSupported(const Instruction *insn) const
 {

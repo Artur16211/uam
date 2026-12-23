@@ -275,6 +275,11 @@ ir_expression *dot(operand a, operand b)
 ir_expression*
 clamp(operand a, operand b, operand c)
 {
+   /* uam: floats take the upper bound first, max(min(x, hi), lo): with min/max returning the number when the other
+    * operand is NaN, clamp(NaN, lo, hi) then gives hi, the same way the vendor compiler's code does
+    */
+   if (a.val->type->is_float())
+      return expr(ir_binop_max, expr(ir_binop_min, a, c), b);
    return expr(ir_binop_min, expr(ir_binop_max, a, b), c);
 }
 

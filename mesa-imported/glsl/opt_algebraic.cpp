@@ -715,6 +715,13 @@ ir_algebraic_visitor::handle_expression(ir_expression *ir)
          if (add->operands[0]->type != add->operands[1]->type)
             continue;
 
+         /* uam: integer addition wraps, so moving a term across < or >= changes the result (0u < 3u + x is
+          * true for all x but one, -3u < x almost never); == and != still hold
+          */
+         if ((ir->operation == ir_binop_less || ir->operation == ir_binop_gequal) &&
+             !add->operands[0]->type->is_float() && !add->operands[0]->type->is_double())
+            continue;
+
          /* Depending of the zero position we want to optimize
           * (0 cmp x+y) into (-x cmp y) or (x+y cmp 0) into (x cmp -y)
           */

@@ -1025,6 +1025,32 @@ ConstantFolding::opnd3(Instruction *i, ImmediateValue &imm2)
    }
 }
 
+// uam: constant conversions follow the instruction's rounding mode (uint(0.8) is 0, not 1), and float to integer
+// conversion saturates to the destination range with NaN giving 0, as F2I does
+static double
+cvtRoundToInt(double v, RoundMode rnd, bool onlyToInt)
+{
+   switch (rnd) {
+   case ROUND_M: if (onlyToInt) return v; /* fallthrough */
+   case ROUND_MI: return floor(v);
+   case ROUND_Z: if (onlyToInt) return v; /* fallthrough */
+   case ROUND_ZI: return trunc(v);
+   case ROUND_P: if (onlyToInt) return v; /* fallthrough */
+   case ROUND_PI: return ceil(v);
+   case ROUND_N: if (onlyToInt) return v; /* fallthrough */
+   default: return nearbyint(v);
+   }
+}
+
+static int64_t
+cvtFloatToInt(double v, RoundMode rnd, double lo, double hi)
+{
+   if (v != v)
+      return 0;
+   v = cvtRoundToInt(v, rnd, false);
+   return (int64_t)CLAMP(v, lo, hi);
+}
+
 bool
 ConstantFolding::createMul(DataType ty, Value *def, Value *a, int64_t b, Value *c)
 {
@@ -1044,9 +1070,10 @@ ConstantFolding::createMul(DataType ty, Value *def, Value *a, int64_t b, Value *
    }
 
    //a * (2^shl + 1) -> a << shl + a
-   //a * -(2^shl + 1) -> -a << shl + a
+   //a * -(2^shl + 1) -> -a << shl - a
    //a * (2^shl - 1) -> a << shl - a
-   //a * -(2^shl - 1) -> -a << shl - a
+   //a * -(2^shl - 1) -> -a << shl + a
+   // uam: the table had the sign of the added term wrong for negative factors (x * -17 gave -15x)
    if (typeSizeof(ty) == 4 &&
        (util_is_power_of_two_or_zero64(absB - 1) ||
         util_is_power_of_two_or_zero64(absB + 1)) &&
@@ -1058,7 +1085,7 @@ ConstantFolding::createMul(DataType ty, Value *def, Value *a, int64_t b, Value *
       Instruction *insn = bld.mkOp3(OP_SHLADD, TYPE_U32, res, a, bld.mkImm(shl), a);
       if (b < 0)
          insn->src(0).mod = Modifier(NV50_IR_MOD_NEG);
-      if (subA)
+      if (subA != (b < 0))
          insn->src(2).mod = Modifier(NV50_IR_MOD_NEG);
 
       if (c)
@@ -1525,7 +1552,10 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
                  src->op == OP_SHR &&
                  src->src(1).getImmediate(imm1) &&
                  i->src(t).mod == Modifier(0) &&
-                 util_is_power_of_two_or_zero(imm0.reg.data.u32 + 1)) {
+                 util_is_power_of_two_or_zero(imm0.reg.data.u32 + 1) &&
+                 // uam: past bit 31 an arithmetic shift brings in copies of the sign, the unsigned extract zeros
+                 (!isSignedType(src->sType) ||
+                  util_last_bit(imm0.reg.data.u32) + (imm1.reg.data.u32 & 31) <= 32)) {
          // low byte = offset, high byte = width
          uint32_t ext = (util_last_bit(imm0.reg.data.u32) << 8) | imm1.reg.data.u32;
          i->op = OP_EXTBF;
@@ -1683,14 +1713,10 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
    case type: \
       switch (i->sType) { \
       case TYPE_F64: \
-         res.data.dst = util_iround(i->saturate ? \
-                                    CLAMP(imm0.reg.data.f64, fmin, fmax) : \
-                                    imm0.reg.data.f64); \
+         res.data.dst = cvtFloatToInt(imm0.reg.data.f64, i->rnd, fmin, fmax); \
          break; \
       case TYPE_F32: \
-         res.data.dst = util_iround(i->saturate ? \
-                                    CLAMP(imm0.reg.data.f32, fmin, fmax) : \
-                                    imm0.reg.data.f32); \
+         res.data.dst = cvtFloatToInt(imm0.reg.data.f32, i->rnd, fmin, fmax); \
          break; \
       case TYPE_S32: \
          res.data.dst = i->saturate ? \
@@ -1726,13 +1752,13 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
          switch (i->sType) {
          case TYPE_F64:
             res.data.f32 = i->saturate ?
-               CLAMP(imm0.reg.data.f64, 0.0f, 1.0f) :
-               imm0.reg.data.f64;
+               CLAMP(cvtRoundToInt(imm0.reg.data.f64, i->rnd, true), 0.0f, 1.0f) :
+               cvtRoundToInt(imm0.reg.data.f64, i->rnd, true);
             break;
          case TYPE_F32:
             res.data.f32 = i->saturate ?
-               CLAMP(imm0.reg.data.f32, 0.0f, 1.0f) :
-               imm0.reg.data.f32;
+               CLAMP(cvtRoundToInt(imm0.reg.data.f32, i->rnd, true), 0.0f, 1.0f) :
+               cvtRoundToInt(imm0.reg.data.f32, i->rnd, true);
             break;
          case TYPE_U16: res.data.f32 = (float) imm0.reg.data.u16; break;
          case TYPE_U32: res.data.f32 = (float) imm0.reg.data.u32; break;
@@ -1839,6 +1865,7 @@ ModifierFolding::visit(BasicBlock *bb)
             continue;
          mod *= mi->src(0).mod;
 
+         const operation oldOp = i->op;
          if ((i->op == OP_ABS) || i->src(s).mod.abs()) {
             // abs neg [abs] = abs
             mod = mod & Modifier(~(NV50_IR_MOD_NEG | NV50_IR_MOD_ABS));
@@ -1854,9 +1881,14 @@ ModifierFolding::visit(BasicBlock *bb)
                i->op = OP_MOV;
          }
 
-         if (target->isModSupported(i, s, mod)) {
+         // uam: neg neg x has already become mov x above; when the target refuses the (empty) modifier, the
+         // source must still be replaced, or the op change alone drops one of the negations (integer -(-x)
+         // was -x)
+         if (target->isModSupported(i, s, mod) || (i->op != oldOp && mod == Modifier(0))) {
             i->setSrc(s, mi->getSrc(0));
             i->src(s).mod *= mod;
+         } else {
+            i->op = oldOp;
          }
       }
 

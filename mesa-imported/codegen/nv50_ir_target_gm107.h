@@ -17,6 +17,7 @@ public:
 
    virtual bool isOpSupported(operation, DataType) const;
    virtual bool isReuseSupported(const Instruction *) const;
+   virtual bool isSatSupported(const Instruction *) const;
 
    virtual bool isBarrierRequired(const Instruction *) const;
 
