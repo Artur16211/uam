@@ -245,7 +245,7 @@ initialize_context(struct gl_context *ctx, gl_api api)
 		pc->MaxAluInstructions = pc->MaxNativeAluInstructions = 16384;
 		pc->MaxTexInstructions = pc->MaxNativeTexInstructions = 16384;
 		pc->MaxTexIndirections = pc->MaxNativeTexIndirections = 16384;
-		pc->MaxAttribs = pc->MaxNativeAttribs = sh == PIPE_SHADER_VERTEX ? 16 : (sh == PIPE_SHADER_FRAGMENT ? (0x1f0 / 16) : (0x200 / 16));
+		pc->MaxAttribs = pc->MaxNativeAttribs = sh == PIPE_SHADER_VERTEX ? 32 : (sh == PIPE_SHADER_FRAGMENT ? (0x1f0 / 16) : (0x200 / 16));
 		pc->MaxTemps = pc->MaxNativeTemps = 128;
 		pc->MaxAddressRegs = pc->MaxNativeAddressRegs = sh == PIPE_SHADER_VERTEX ? 1 : 0;
 		pc->MaxUniformComponents = 65536/4;

@@ -54,7 +54,8 @@ bool tgsi_translate_vertex(struct gl_context *ctx, struct gl_program *prog, int8
 	ubyte output_semantic_index[VARYING_SLOT_MAX] = {0};
 
 	// maps a TGSI input index back to a Mesa VERT_ATTRIB_x
-	ubyte index_to_input[PIPE_MAX_ATTRIBS];
+	// (one more than the inputs: the edge flag is set up after up to 32 of them)
+	ubyte index_to_input[PIPE_MAX_ATTRIBS + 1];
 	ubyte num_inputs = 0;
 	// Reverse mapping of the above
 	ubyte input_to_index[VERT_ATTRIB_MAX];
