@@ -3888,7 +3888,9 @@ Converter::handleInstruction(const struct tgsi_full_instruction *insn)
       uint32_t level = tgsi.getSrc(0).getValueU32(0, info);
       geni = mkOp(OP_MEMBAR, TYPE_NONE, NULL);
       geni->fixed = 1;
-      if (!(level & ~(TGSI_MEMBAR_THREAD_GROUP | TGSI_MEMBAR_SHARED)))
+      // uam: groupMemoryBarrier() orders every kind of memory, but only for the work group: CTA scope is enough
+      if (!(level & ~(TGSI_MEMBAR_THREAD_GROUP | TGSI_MEMBAR_SHARED)) ||
+          ((level & TGSI_MEMBAR_THREAD_GROUP) && !getenv("UAM_GROUP_MEMBAR_GL")))
          geni->subOp = NV50_IR_SUBOP_MEMBAR(M, CTA);
       else
          geni->subOp = NV50_IR_SUBOP_MEMBAR(M, GL);

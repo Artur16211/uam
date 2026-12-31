@@ -385,6 +385,48 @@ IndirectPropagation::visit(BasicBlock *bb)
          }
          if (!insn)
             continue;
+         // uam: a global address base64 + offset32 whose offset has a constant term (index + c, index << n + c,
+         // (index + c) << n): the constant goes into the access's offset, so neighbouring elements share one 64-bit
+         // address (the 32-bit offset of an access inside its buffer does not wrap)
+         if (insn->op == OP_ADD && typeSizeof(insn->dType) == 8 && !isFloatType(insn->dType) && insn->predSrc < 0 &&
+             !insn->subOp && !insn->src(0).mod && !insn->src(1).mod && insn->flagsDef < 0 && insn->flagsSrc < 0 &&
+             i->src(s).getFile() == FILE_MEMORY_GLOBAL && !getenv("UAM_NO_GLOBAL_OFFSET_FOLD")) {
+            int o = insn->getSrc(0)->reg.size == 4 ? 0 : insn->getSrc(1)->reg.size == 4 ? 1 : -1;
+            Instruction *oi = o >= 0 && insn->getSrc(o)->reg.file == FILE_GPR ? insn->getSrc(o)->getUniqueInsn() : NULL;
+            auto plain = [](const Instruction *x) {
+               return x && x->predSrc < 0 && !x->subOp && typeSizeof(x->dType) == 4 && !isFloatType(x->dType) &&
+                      !x->saturate && x->flagsDef < 0 && x->flagsSrc < 0 && !x->src(0).mod &&
+                      (!x->srcExists(1) || !x->src(1).mod) && (!x->srcExists(2) || !x->src(2).mod);
+            };
+            Value *root = NULL;
+            uint32_t shift = 0, cst = 0;
+            ImmediateValue m, c;
+            if (plain(oi) && oi->op == OP_ADD && oi->src(1).getImmediate(c)) {
+               root = oi->getSrc(0); cst = c.reg.data.u32;
+            } else if (plain(oi) && oi->op == OP_SHLADD && oi->src(1).getImmediate(m) && m.reg.data.u32 < 32 &&
+                       oi->src(2).getImmediate(c)) {
+               root = oi->getSrc(0); shift = m.reg.data.u32; cst = c.reg.data.u32;
+            } else if (plain(oi) && oi->op == OP_SHL && oi->src(1).getImmediate(m) && m.reg.data.u32 < 32) {
+               Instruction *ai = oi->getSrc(0)->getUniqueInsn();
+               ImmediateValue m2;
+               if (plain(ai) && ai->op == OP_ADD && ai->src(1).getImmediate(c)) {
+                  root = ai->getSrc(0); shift = m.reg.data.u32; cst = c.reg.data.u32 << shift;
+               } else if (plain(ai) && ai->op == OP_SHLADD && ai->src(1).getImmediate(m2) &&
+                          m2.reg.data.u32 + m.reg.data.u32 < 32 && ai->src(2).getImmediate(c)) {
+                  root = ai->getSrc(0); shift = m.reg.data.u32 + m2.reg.data.u32; cst = c.reg.data.u32 << m.reg.data.u32;
+               }
+            }
+            if (root && root->reg.file == FILE_GPR && cst &&
+                targ->insnCanLoadOffset(i, s, i->src(s).get()->reg.data.offset + (int32_t)cst)) {
+               Value *off = shift ? bld.mkOp2v(OP_SHL, TYPE_U32, bld.getSSA(), root, bld.mkImm(shift)) : root;
+               Value *addr = bld.getSSA(8);
+               bld.mkOp2(OP_ADD, insn->dType, addr, o == 0 ? off : insn->getSrc(0), o == 0 ? insn->getSrc(1) : off);
+               i->setIndirect(s, 0, addr);
+               i->setSrc(s, cloneShallow(func, i->getSrc(s)));
+               i->src(s).get()->reg.data.offset += cst;
+            }
+            continue;
+         }
          if (insn->op == OP_ADD && !isFloatType(insn->dType)) {
             if (insn->src(0).getFile() != targ->nativeFile(FILE_ADDRESS) ||
                 !insn->src(1).getImmediate(imm) ||
@@ -6696,9 +6738,39 @@ Program::optimizeSSA(int level)
    return true;
 }
 
+// uam: a work group memory barrier (MEMBAR.CTA) right before BAR.SYNC orders nothing the barrier does not: the
+// barrier already makes every memory access a thread made before it visible to the group after it (NVIDIA's compiler
+// emits none for memoryBarrierShared() or groupMemoryBarrier() followed by barrier()). Only arithmetic may stand
+// between them; MEMBAR.GL (device scope) always stays. UAM_KEEP_MEMBAR_CTA=1 keeps them.
+class MembarBeforeBarrier : public Pass
+{
+private:
+   virtual bool visit(BasicBlock *bb)
+   {
+      static const bool keep = getenv("UAM_KEEP_MEMBAR_CTA") != NULL;
+      if (keep)
+         return true;
+      Instruction *next;
+      for (Instruction *i = bb->getEntry(); i; i = next) {
+         next = i->next;
+         if (i->op != OP_MEMBAR || i->predSrc >= 0 ||
+             NV50_IR_SUBOP_MEMBAR_SCOPE(i->subOp) != NV50_IR_SUBOP_MEMBAR_CTA)
+            continue;
+         Instruction *j = i->next;
+         while (j && j->op != OP_BAR && !j->asFlow() && !j->join && !j->fixed &&
+                getMemoryOrderClass(j) == MEMORY_NONE)
+            j = j->next;
+         if (j && j->op == OP_BAR && j->subOp == NV50_IR_SUBOP_BAR_SYNC && j->predSrc < 0)
+            delete_Instruction(prog, i);
+      }
+      return true;
+   }
+};
+
 bool
 Program::optimizePostRA(int level)
 {
+   RUN_PASS(1, MembarBeforeBarrier, run);
    RUN_PASS(2, FlatteningPass, run);
    RUN_PASS(2, PostRaLoadPropagation, run);
    RUN_PASS(2, PostRaCopyElim, run);

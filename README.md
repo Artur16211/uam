@@ -45,6 +45,8 @@ UAM is based on [mesa](https://www.mesa3d.org/)'s GLSL parser and TGSI infrastru
 	- SSBO size calculations use unsigned math instead of signed math, which results in better codegen.
 	- `ballotARB()` called with a constant argument now results in optimal codegen using the PT predicate register.
 	- `discard` runs as soon as its condition is known (before later texture fetches, interpolations and arithmetic), so a warp whose pixels are all discarded stops there.
+	- No `MEMBAR.CTA` before `BAR.SYNC` (`memoryBarrierShared()` / `groupMemoryBarrier()` then `barrier()`): the barrier already orders the group's memory; `groupMemoryBarrier()` alone is a work group (CTA) barrier, not a device one.
+	- Constant terms of storage buffer offsets (`d[i + 64]`) go into the load/store offset, so neighbouring elements share one 64-bit address.
 	- `textureGrad` with both gradients zero is one explicit-level lookup (same level and filter after the sampler's clamp) instead of a gradient lookup or four samples.
 	- Vector loads and stores of storage buffers, shared and local memory are combined (64/128 bits) in every stage where the address is proven aligned; storage buffers must start at a multiple of 16 bytes (`DK_STORAGE_BUF_ALIGNMENT`).
 	- **Bugfixes**:
