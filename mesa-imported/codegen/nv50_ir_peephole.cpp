@@ -4740,6 +4740,13 @@ isMemoryOrdered(const Instruction *a, const Instruction *b)
    MemoryOrderClass ca = getMemoryOrderClass(a), cb = getMemoryOrderClass(b);
    if (ca == MEMORY_NONE || cb == MEMORY_NONE)
       return false;
+   // uam: a discard may move up past reads (textures, interpolations, loads), as NVIDIA's compiler moves it to just
+   // after its condition (discarded pixels still count as helpers for the derivatives of the others in their quad);
+   // a read never moves up past a discard, which would only delay the discard. Writes and fences keep their order.
+   // (a comes before b)
+   static const bool discardFence = getenv("UAM_DISCARD_FENCE") != NULL;
+   if (!discardFence && b->op == OP_DISCARD && ca == MEMORY_READ)
+      return false;
    if (ca == MEMORY_FENCE || cb == MEMORY_FENCE)
       return true;
    // two reads may pass each other; a write orders against anything touching the same memory
@@ -5872,8 +5879,10 @@ PostRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Ins
          ++npred[j];
       }
    std::vector<int> prio(n, 0);
+   // uam: what a discard's condition needs comes first too (the discard's weight passes up to it)
+   static const bool lateDiscardPrio = getenv("UAM_DISCARD_FENCE") != NULL;
    for (int i = n - 1; i >= 0; --i) {
-      int p = 1;
+      int p = !lateDiscardPrio && insns[i]->op == OP_DISCARD ? 1 << 16 : 1;
       for (size_t k = 0; k < succ[i].size(); ++k)
          p = MAX2(p, succ[i][k].second + prio[succ[i][k].first]);
       prio[i] = p;
@@ -5892,6 +5901,13 @@ PostRaScheduler::schedule(BasicBlock *bb, std::vector<Instruction *> &insns, Ins
       for (int i = 0; i < n; ++i) {
          if (done[i] || npred[i])
             continue;
+         // uam: a discard goes as soon as its condition is computed, even if that waits for the comparison: a warp
+         // whose threads are all discarded then fetches and computes nothing more (NVIDIA's compiler does the same)
+         static const bool lateDiscard = getenv("UAM_DISCARD_FENCE") != NULL;
+         if (!lateDiscard && insns[i]->op == OP_DISCARD) {
+            best = i;
+            break;
+         }
          const bool ok = !usesBar[i] || schedBarrierRoom(pending, insns, i);
          if (best < 0 || ok != bestOk) {
             if (best < 0 || ok)
@@ -5946,9 +5962,12 @@ PostRaScheduler::visit(BasicBlock *bb)
 {
    std::vector<Instruction *> run;
    Instruction *next;
+   // uam: a discard is fixed, but only its order against writes and fences matters (isMemoryOrdered): it may move
+   static const bool lateDiscard = getenv("UAM_DISCARD_FENCE") != NULL;
    for (Instruction *i = bb->getEntry(); i; i = next) {
       next = i->next;
-      if (i->fixed || i->join || i->asFlow() || i->op == OP_PHI || i->op == OP_UNION) {
+      const bool movableDiscard = !lateDiscard && i->op == OP_DISCARD && !i->join;
+      if ((i->fixed && !movableDiscard) || i->join || i->asFlow() || i->op == OP_PHI || i->op == OP_UNION) {
          schedule(bb, run, i);
          run.clear();
          continue;
