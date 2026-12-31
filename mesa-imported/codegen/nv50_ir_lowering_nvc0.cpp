@@ -1344,6 +1344,38 @@ NVC0LoweringPass::handleTXD(TexInstruction *txd)
    unsigned expected_args = arg;
    const int chipset = prog->getTarget()->getChipset();
 
+   // Both gradients zero (how GLSL without textureLod for a target, e.g. a shadow array, asks for one level): the
+   // level of detail is log2(0) = -inf before the sampler's bias and clamp, so an explicit level far below any bias
+   // gives the same texel and filter: one TXL instead of TXD (or the four samples and shuffles of handleManualTXD)
+   if (!getenv("UAM_NO_ZERO_GRAD_TXL")) {
+      // (the gradients' ValueRefs have no instruction, so follow the value's moves here)
+      auto isZero = [](Value *v) {
+         for (int n = 0; v && n < 4; ++n) {
+            if (v->reg.file == FILE_IMMEDIATE)
+               return (v->reg.data.u32 & 0x7fffffff) == 0;
+            Instruction *mi = v->getUniqueInsn();
+            if (!mi || mi->op != OP_MOV || mi->src(0).mod || mi->getPredicate())
+               return false;
+            v = mi->getSrc(0);
+         }
+         return false;
+      };
+      bool zero = true;
+      for (int c = 0; c < dim && zero; ++c)
+         zero = isZero(txd->dPdx[c].get()) && isZero(txd->dPdy[c].get());
+      if (zero) {
+         for (int c = 0; c < dim; ++c) {
+            txd->dPdx[c].set(NULL);
+            txd->dPdy[c].set(NULL);
+         }
+         bld.setPosition(txd, false);
+         txd->moveSources(arg, 1);
+         txd->setSrc(arg, bld.loadImm(NULL, -64.0f));
+         txd->op = OP_TXL;
+         return handleTEX(txd);
+      }
+   }
+
    if (chipset >= NVISA_GK104_CHIPSET) {
       if (!txd->tex.target.isArray() && txd->tex.useOffsets)
          expected_args++;

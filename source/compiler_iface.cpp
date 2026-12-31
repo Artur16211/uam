@@ -283,6 +283,7 @@ DekoCompiler::DekoCompiler(pipeline_stage stage, int optLevel, bool nvn) :
 	m_info.io.fbtexBindBase  = 0x00c;         // This is used for implementing TGSI_OPCODE_FBFETCH, itself used for KHR/NV_blend_equation_advanced and EXT_shader_framebuffer_fetch.
 	m_info.io.sampleInfoBase = 0x830;         // This is a LUT needed to implement gl_SamplePosition, it contains MSAA base sample positions.
 	m_info.io.uboInfoBase    = 0x020;         // Similar to bufInfoBase, but for UBOs. Compute shaders need this because there aren't enough hardware constbufs.
+	m_info.io.uboInfoEntry   = 8;             // Bytes an entry of that table takes (an address)
 	m_info.prop.cp.gridInfoBase = 0x000;      // Compute dimension parameters (gl_LocalGroupSizeARB and gl_NumWorkGroups)
 
 	// --nvn: the buffers where NVN's driver keeps them in its bank 0, so the program runs under a game's NVN: each stage's
@@ -296,6 +297,7 @@ DekoCompiler::DekoCompiler(pipeline_stage stage, int optLevel, bool nvn) :
 		static const uint16_t storage[] = { 0x110, 0x210, 0x310, 0x410, 0x510, 0x310 };
 		m_info.io.bufInfoBase = storage[stage];
 		m_info.io.uboInfoBase = 0x210;
+		m_info.io.uboInfoEntry = 16;
 	}
 
 	// The following fields are unused in our case, but are kept here for reference's sake:

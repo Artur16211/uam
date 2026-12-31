@@ -964,9 +964,10 @@ ConstantFolding::tryCollapseChainedMULs(Instruction *mul2,
             mul2->def(0).replace(mul1->getDef(0), false);
             mul1->saturate = mul2->saturate;
          } else
-         if (prog->getTarget()->isPostMultiplySupported(OP_MUL, f, e)) {
+         if (prog->getTarget()->isPostMultiplySupported(OP_MUL, f * exp2f(mul1->postFactor), e)) {
             // c = mul a, b
             // d = mul c, imm   -> d = mul_x_imm a, b
+            // (the post factor mul1 already has is part of the new one)
             mul1->postFactor = e;
             mul2->def(0).replace(mul1->getDef(0), false);
             if (f < 0)
@@ -990,7 +991,8 @@ ConstantFolding::tryCollapseChainedMULs(Instruction *mul2,
       if (insn->op == OP_MUL && insn->dType == TYPE_F32)
          if (!insn->src(s2).mod && !insn->src(t2).getImmediate(imm1))
             mul2 = insn;
-      if (mul2 && prog->getTarget()->isPostMultiplySupported(OP_MUL, f, e)) {
+      if (mul2 && prog->getTarget()->isPostMultiplySupported(OP_MUL, f * exp2f(mul2->postFactor), e)) {
+         // (the post factor mul2 already has is part of the new one)
          mul2->postFactor = e;
          mul2->setSrc(s2, mul1->src(t));
          if (f < 0)
@@ -1117,6 +1119,21 @@ knownLowZeroBits(Value *v, int depth)
       return u ? ffs(u) - 1 : 32;
    }
    Instruction *i = v->getUniqueInsn();
+   // XMAD (how GM107 multiplies): (a.half * b.half) [<< 16 with PSL] + c; a high half keeps the bits above 16
+   if (i && depth <= 6 && i->op == OP_XMAD && i->predSrc < 0 && !i->defExists(1) && typeSizeof(i->dType) == 4 &&
+       i->flagsDef < 0 && i->flagsSrc < 0 && !i->saturate && !i->src(0).mod && !i->src(1).mod && !i->src(2).mod &&
+       !(i->subOp & (NV50_IR_SUBOP_XMAD_MRG | NV50_IR_SUBOP_XMAD_CMODE_MASK)) &&
+       !(i->subOp & ~(NV50_IR_SUBOP_XMAD_PSL | NV50_IR_SUBOP_XMAD_H1_MASK))) {
+      int half[2];
+      for (int k = 0; k < 2; ++k) {
+         const int z = knownLowZeroBits(i->getSrc(k), depth + 1);
+         half[k] = (i->subOp & NV50_IR_SUBOP_XMAD_H1(k)) ? MAX2(z - 16, 0) : z;
+         if (half[k] >= 16)
+            return knownLowZeroBits(i->getSrc(2), depth + 1); // a zero half: the product is 0
+      }
+      int prod = half[0] + half[1] + ((i->subOp & NV50_IR_SUBOP_XMAD_PSL) ? 16 : 0);
+      return MIN2(MIN2(32, prod), knownLowZeroBits(i->getSrc(2), depth + 1));
+   }
    if (!i || depth > 6 || i->predSrc >= 0 || i->defExists(1) || typeSizeof(i->dType) != 4 ||
        isFloatType(i->dType) || i->subOp || i->src(0).mod || (i->srcExists(1) && i->src(1).mod) ||
        (i->srcExists(2) && i->src(2).mod) || i->saturate || i->flagsDef >= 0 || i->flagsSrc >= 0)
@@ -3003,6 +3020,82 @@ updateLdStOffset(Instruction *ldst, int32_t offset, Function *fn)
 }
 
 // Combine loads and stores, forward stores to loads where possible.
+// uam: low bits known to be zero in the address of an indirect global, shared or local access. A storage buffer's
+// address comes from the driver constant buffer's table and is a multiple of 16 (DK_STORAGE_BUF_ALIGNMENT); the
+// table of the uniform buffers compute shaders read as storage holds multiples of 256 (DK_UNIFORM_BUF_ALIGNMENT)
+static int
+driverTableAddressLowZeroBits(const Program *prog, const Value *sym)
+{
+   if (sym->reg.file != FILE_MEMORY_CONST || sym->reg.fileIndex != prog->driver->io.auxCBSlot)
+      return 0;
+   // an indirect index into either table is scaled to whole entries (loadResInfo64, loadUboInfo64)
+   const int off = sym->reg.data.offset;
+   const int buf = prog->driver->io.bufInfoBase;
+   const int ubo = prog->driver->io.uboInfoBase;
+   const int uboEntry = prog->driver->io.uboInfoEntry;
+   if (off >= buf && off < buf + 16 * 16 && !((off - buf) & 15))
+      return 4;
+   if (prog->getType() == Program::TYPE_COMPUTE && off >= ubo && off < ubo + 16 * uboEntry &&
+       !((off - ubo) % uboEntry))
+      return 8;
+   return 0;
+}
+
+static int
+knownAddressLowZeroBits(const Program *prog, Value *v, int depth)
+{
+   if (!v || depth > 8)
+      return 0;
+   // a table entry read straight as an operand (load propagation)
+   if (v->reg.file == FILE_MEMORY_CONST)
+      return v->reg.size == 8 ? driverTableAddressLowZeroBits(prog, v) : 0;
+   if (v->reg.file == FILE_IMMEDIATE || v->reg.size == 4)
+      return knownLowZeroBits(v, 0);
+   Instruction *i = v->getUniqueInsn();
+   if (!i || i->predSrc >= 0 || i->saturate || i->flagsDef >= 0 || i->flagsSrc >= 0 ||
+       typeSizeof(i->dType) != 8)
+      return 0;
+   for (int s = 0; i->srcExists(s); ++s)
+      if (i->src(s).mod)
+         return 0;
+   switch (i->op) {
+   case OP_MOV:
+      return i->src(0).getFile() == FILE_GPR ? knownAddressLowZeroBits(prog, i->getSrc(0), depth + 1) : 0;
+   case OP_MERGE:
+      // the low word decides the alignment
+      return i->srcExists(0) && i->getSrc(0)->reg.size == 4 ? knownLowZeroBits(i->getSrc(0), 0) : 0;
+   case OP_ADD:
+      if (i->subOp || !i->srcExists(1) || i->srcExists(2))
+         return 0;
+      return MIN2(knownAddressLowZeroBits(prog, i->getSrc(0), depth + 1),
+                  knownAddressLowZeroBits(prog, i->getSrc(1), depth + 1));
+   case OP_LOAD:
+      if (i->src(0).getFile() != FILE_MEMORY_CONST || i->getIndirect(0, 1))
+         return 0;
+      return driverTableAddressLowZeroBits(prog, i->getSrc(0));
+   default:
+      return 0;
+   }
+}
+
+// uam: a wide access of an indirect address must be aligned to its size: in memory only when the address is proven
+// to be (UAM_MEM_ASSUME_ALIGNED=1: the old rule, trusted outside compute shaders, refused in them)
+static bool
+indirectWideAccessAligned(const Program *prog, const Instruction *insn, int size)
+{
+   const Value *rel = insn->getIndirect(0, 0);
+   if (!rel)
+      return true;
+   const DataFile file = insn->src(0).getFile();
+   static const bool assume = getenv("UAM_MEM_ASSUME_ALIGNED") != NULL;
+   if (assume || (file != FILE_MEMORY_GLOBAL && file != FILE_MEMORY_SHARED && file != FILE_MEMORY_LOCAL))
+      return prog->getType() != Program::TYPE_COMPUTE;
+   if (insn->getIndirect(0, 1))
+      return false;
+   const int need = size > 8 ? 4 : size > 4 ? 3 : 2;
+   return knownAddressLowZeroBits(prog, const_cast<Value *>(rel), 0) >= need;
+}
+
 class MemoryOpt : public Pass
 {
 private:
@@ -3108,8 +3201,8 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
    if (((size == 0x8) && (MIN2(offLd, offRc) & 0x7)) ||
        ((size == 0xc) && (MIN2(offLd, offRc) & 0xf)))
       return false;
-   // for compute indirect loads are not guaranteed to be aligned
-   if (prog->getType() == Program::TYPE_COMPUTE && rec->rel[0])
+   // an indirect address must be proven aligned to the new size
+   if (!constPair && !indirectWideAccessAligned(prog, ld, size))
       return false;
 
    assert(sizeRc + sizeLd <= 16 && offRc != offLd);
@@ -3170,8 +3263,8 @@ MemoryOpt::combineSt(Record *rec, Instruction *st)
    // no unaligned stores
    if (size == 8 && MIN2(offRc, offSt) & 0x7)
       return false;
-   // for compute indirect stores are not guaranteed to be aligned
-   if (prog->getType() == Program::TYPE_COMPUTE && rec->rel[0])
+   // an indirect address must be proven aligned to the new size
+   if (!indirectWideAccessAligned(prog, st, size))
       return false;
 
    // There's really no great place to put this in a generic manner. Seemingly

@@ -43,9 +43,13 @@ UAM is based on [mesa](https://www.mesa3d.org/)'s GLSL parser and TGSI infrastru
 	- Non-bindless image operations are supported natively instead of being emulated with bindless operations.
 	- SSBO size calculations use unsigned math instead of signed math, which results in better codegen.
 	- `ballotARB()` called with a constant argument now results in optimal codegen using the PT predicate register.
+	- `textureGrad` with both gradients zero is one explicit-level lookup (same level and filter after the sampler's clamp) instead of a gradient lookup or four samples.
+	- Vector loads and stores of storage buffers, shared and local memory are combined (64/128 bits) in every stage where the address is proven aligned; storage buffers must start at a multiple of 16 bytes (`DK_STORAGE_BUF_ALIGNMENT`).
 	- **Bugfixes**:
 		- Bindless texture queries were broken.
 		- `IMAD` instruction encoding with negated operands was broken.
+		- A read of shared or storage memory could be moved past `barrier()` or a call (GLSL tree grafting).
+		- Chained multiplications by powers of two lost the post factor the first one already had.
 	- Minor changes done to match properties observed in official shader code:
 		- `MOV Rd,RZ` is now preferred to `MOV32I Rd,0`.
 		- `LDG`/`STG` instructions are used for SSBO accesses instead of `LD`/`ST`.

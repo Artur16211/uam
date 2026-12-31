@@ -196,6 +196,7 @@ struct nv50_ir_prog_info
       uint8_t msInfoCBSlot;      /* cX[] used for multisample info */
       uint16_t msInfoBase;       /* base address for multisample info */
       uint16_t uboInfoBase;      /* base address for compute UBOs (gk104+) */
+      uint8_t uboInfoEntry;      /* uam: bytes an entry of that table takes */
    } io;
 
    /* driver callback to assign input/output locations */

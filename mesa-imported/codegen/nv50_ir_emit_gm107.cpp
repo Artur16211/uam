@@ -516,7 +516,8 @@ CodeEmitterGM107::emitNEG2(int pos, const ValueRef &a, const ValueRef &b)
 void
 CodeEmitterGM107::emitFMZ(int pos, int len)
 {
-   emitField(pos, len, insn->dnz << 1 | insn->ftz);
+   // 0 none, 1 FTZ, 2 FMZ (which flushes denormals too); 3 is not a mode
+   emitField(pos, len, insn->dnz ? 2 : insn->ftz);
 }
 
 void
